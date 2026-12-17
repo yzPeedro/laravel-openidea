@@ -2,6 +2,11 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+- Classic string route actions (`'Controller@method'`, `'Sub\Controller@method'`, `['uses' => '…']`, `Route::namespace(...)`, `Route::group(['namespace' => ...])`, `Route::controller(…)->group(…)`, `Route::fallback(…)`, and `Route::resource('…', 'Controller')`) now resolve in route parsing, Ctrl+click navigation (class half to the class, method half and inherited parent methods to the method, disambiguated by namespace), and missing-method inspections.
+- Bidirectional route ↔ controller navigation now also supports `nwidart/laravel-modules` (`Modules/<Module>/Routes/` ↔ `Modules/<Module>/Http/Controllers/`, respecting `RouteServiceProvider::$moduleNamespace`) and controller method Ctrl+click / Show Usages to route actions, while keeping `DocumentIndexer` fast on large projects. Route → controller Ctrl+click runs before cold project warm-up so large module route indexes cannot exhaust the WASM fuel budget mid-jump; controller method indexes include enabled module controllers.
+
 ## 0.17.1
 
 - *Create <Controller>::<method>()* no longer adds a second `use … Request;` when the short name `Request` is already taken, as by `use Illuminate\Support\Facades\Request;`: the PHP file stopped compiling (*name is already in use*) and the controller could no longer load. The new methods now write `\Illuminate\Http\Request` in full in that case, and reuse an alias the file already has for it (`use Illuminate\Http\Request as HttpRequest;`).
