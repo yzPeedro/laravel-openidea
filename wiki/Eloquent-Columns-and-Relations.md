@@ -27,8 +27,11 @@ The column is the first argument unless the table says otherwise.
 | --- | --- |
 | `where`, `orWhere`, `whereNot`, `orWhereNot`, `whereIn`, `orWhereIn`, `whereNotIn`, `orWhereNotIn`, `whereNull`, `orWhereNull`, `whereNotNull`, `orWhereNotNull`, `whereBetween`, `orWhereBetween`, `whereNotBetween`, `whereDate`, `whereMonth`, `whereDay`, `whereYear`, `whereTime`, `whereColumn`, `whereLike`, `orWhereLike`, `firstWhere`, `whereJsonContains` | first |
 | `orderBy`, `orderByDesc`, `latest`, `oldest`, `having`, `value`, `increment`, `decrement`, `sum`, `avg`, `average`, `max`, `min` | first |
-| `select`, `addSelect`, `groupBy`, `pluck` | first and second, also inside an array (`select(['id', ''])`) |
-| `create`, `update`, `fill`, `forceFill`, `firstOrCreate`, `firstOrNew`, `updateOrCreate`, `where`, `make`, `forceCreate` | the keys of an array argument (`create(['name' => …])`), including a key you are still typing before its `=>` |
+| `select`, `addSelect`, `groupBy` | every argument, also inside an array (`select(['id', ''])`) |
+| `pluck` | first and second |
+| `get`, `all`, `first`, `firstOrFail` | inside an array as the first argument (`get(['id', ''])`) |
+| `find`, `findOrFail`, `findMany` | inside an array as the second argument |
+| `create`, `createMany`, `createQuietly`, `insert`, `insertOrIgnore`, `insertGetId`, `upsert`, `update`, `updateOrInsert`, `fill`, `forceFill`, `firstOrCreate`, `firstOrNew`, `updateOrCreate`, `where`, `orWhere`, `make`, `forceCreate`, `forceCreateQuietly` | the keys of an array argument (`create(['name' => …])`), including a key you are still typing before its `=>` |
 
 ### Calls that complete relations
 
