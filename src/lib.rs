@@ -1329,6 +1329,9 @@ impl Laravel {
             return;
         };
         let Some((head, steps)) = php::chain(&tokens, open) else {
+            if let Some((table, _)) = eloquent::db_table_context(text, arg.call_start) {
+                arg.head = Some(format!("@table:{table}"));
+            }
             return;
         };
         if !head.starts_with('$') && steps.is_empty() || head == "$this" {
@@ -1338,6 +1341,20 @@ impl Laravel {
             self.head_model(project, root, (text, arg.call_start), &head, &steps, 0)
         {
             arg.head = Some(model);
+        } else if let Some((table, _)) = eloquent::db_table_context(text, arg.call_start) {
+            arg.head = Some(format!("@table:{table}"));
+        }
+    }
+
+    fn resolve_table_alias(text: &str, call_start: usize, want: &mut Want) {
+        if let Want::Columns {
+            model: None,
+            table: Some(t),
+        } = want
+            && let Some((_, aliases)) = eloquent::db_table_context(text, call_start)
+            && let Some(real) = aliases.get(t.as_str())
+        {
+            *t = real.clone();
         }
     }
 
@@ -2393,7 +2410,10 @@ impl Laravel {
             self.infer_head(project, root, &doc.text, &mut arg);
         }
         let scope = scope_of(&doc.text);
-        let seg = refs::segment(&arg, cursor.checked_sub(arg.start)?, &scope)?;
+        let mut seg = refs::segment(&arg, cursor.checked_sub(arg.start)?, &scope)?;
+        if !blade {
+            Self::resolve_table_alias(&doc.text, arg.call_start, &mut seg.want);
+        }
         let key = arg
             .value
             .get(seg.start..seg.end)
@@ -3163,9 +3183,12 @@ impl Providers for Laravel {
         }
         let scope = scope_of(&doc.text);
         let within = cursor - arg.start;
-        let Some(seg) = refs::segment(&arg, within, &scope) else {
+        let Some(mut seg) = refs::segment(&arg, within, &scope) else {
             return Vec::new();
         };
+        if !blade {
+            Self::resolve_table_alias(&doc.text, arg.call_start, &mut seg.want);
+        }
         let (kind, entries) = self.resolve(&seg.want, &project, &root, doc);
         let start = (arg.start + seg.start).min(cursor);
         let quote = doc.text[..arg.start]
@@ -8054,5 +8077,129 @@ return [
             .collect();
         found.sort();
         assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn db_table_columns_complete_and_jump_with_joins_and_aliases() {
+        let host = setup();
+        host.add_file(
+            "database/migrations/2024_01_01_create_work_orders_table.php",
+            "<?php\nSchema::create('work_orders', function (Blueprint $table) {\n    $table->id();\n    $table->integer('status');\n});\n",
+        );
+        host.add_file(
+            "database/migrations/2024_01_02_create_work_order_details_table.php",
+            "<?php\nSchema::create('work_order_details', function (Blueprint $table) {\n    $table->id();\n    $table->foreignId('work_order_id');\n    $table->text('content');\n});\n",
+        );
+        let src = r#"<?php
+use Illuminate\Support\Facades\DB;
+
+function query() {
+    DB::table('work_order_details')->select(['content'])->where('content', 'x')->get();
+    DB::table('work_orders as wo')
+        ->leftJoin('work_order_details as d', 'd.work_order_id', '=', 'wo.id')
+        ->select(['wo.status', 'd.content'])
+        ->get();
+    $q = DB::table('work_order_details');
+    $q->where('content', 'y')->get();
+}
+"#;
+        let d = doc("app/Http/Controllers/DbController.php", src);
+        let mut plugin = Laravel::default();
+
+        let direct = plugin.definition(&d, at(src, "select(['content'])", 10));
+        assert_eq!(
+            direct[0].path,
+            "/project/database/migrations/2024_01_02_create_work_order_details_table.php"
+        );
+        assert_eq!(direct[0].range.start.line, 4);
+
+        let wo_status = plugin.definition(&d, at(src, "wo.status", 4));
+        assert_eq!(
+            wo_status[0].path,
+            "/project/database/migrations/2024_01_01_create_work_orders_table.php"
+        );
+        assert_eq!(wo_status[0].range.start.line, 3);
+
+        let d_content = plugin.definition(&d, at(src, "d.content", 3));
+        assert_eq!(
+            d_content[0].path,
+            "/project/database/migrations/2024_01_02_create_work_order_details_table.php"
+        );
+        assert_eq!(d_content[0].range.start.line, 4);
+
+        let split = plugin.definition(&d, at(src, "where('content', 'y')", 8));
+        assert_eq!(
+            split[0].path,
+            "/project/database/migrations/2024_01_02_create_work_order_details_table.php"
+        );
+        assert_eq!(split[0].range.start.line, 4);
+
+        let items = plugin.completion(&d, at(src, "select(['content'])", 10), None);
+        assert!(labels(&items).contains(&"content"), "{:?}", labels(&items));
+        let joined_items = plugin.completion(&d, at(src, "wo.status", 4), None);
+        assert!(
+            labels(&joined_items).contains(&"status"),
+            "{:?}",
+            labels(&joined_items)
+        );
+    }
+
+    #[test]
+    fn db_table_columns_follow_the_chain_of_the_call() {
+        let host = setup();
+        for table in ["orders", "customers"] {
+            host.add_file(
+                &format!("database/migrations/2024_01_01_create_{table}_table.php"),
+                &format!("<?php\nSchema::create('{table}', function (Blueprint $table) {{\n    $table->integer('status');\n}});\n"),
+            );
+        }
+        let mut plugin = Laravel::default();
+        let mut target = |body: &str| {
+            let src =
+                format!("<?php\nclass X {{\n    function f() {{\n        {body}\n    }}\n}}\n");
+            let cursor = src.find('~').unwrap();
+            let src = src.replace('~', "");
+            let found = plugin.definition(&doc("app/X.php", &src), position(&src, cursor));
+            found.first().map_or("none", |l| {
+                if l.path.contains("customers") {
+                    "customers"
+                } else {
+                    "orders"
+                }
+            })
+        };
+        for body in [
+            "return view('d', ['a' => DB::table('orders')->count(), 'b' => DB::table('customers')->where('sta~tus', 1)->get()]);",
+            "foo(DB::table('orders')->count(), DB::table('customers')->where('sta~tus', 1)->get());",
+            "if (DB::table('orders')->exists()) { return 1; }\n DB::table('customers')->where('sta~tus', 1)->get();",
+            "foreach (DB::table('orders')->get() as $o) { echo 1; }\n DB::table('customers')->where('sta~tus', 1)->get();",
+            "$q = DB::table('customers'); return $q->where('sta~tus', 1)->get();",
+            "$q = DB::table('customers'); if ($a) { $q = $q->where('id', 1); } return $q->where('sta~tus', 1);",
+            "$q = DB::table('orders'); $q = DB::table('customers'); $q->where('sta~tus', 1);",
+            "$q = DB::table('customers'); $c = clone $q; $c->where('sta~tus', 1);",
+            "$q = DB::table('customers'); $x = (clone $q)->where('sta~tus', 1);",
+            "$q = DB::table('customers'); return (clone $q)->where('sta~tus', 1);",
+            "$q = DB::table('customers'); $f = function () use ($q) { $q->where('sta~tus', 1); };",
+            "$q = DB::table('customers'); $f = function ($q) { $q = DB::table('orders'); }; $q->where('sta~tus', 1);",
+            "$q = DB::table('customers')->whereIn('id', DB::table('orders')->select('id')); $q->where('sta~tus', 1);",
+            "DB::connection('x')->table('customers')->where('sta~tus', 1);",
+            "$db->table('customers')->where('sta~tus', 1);",
+            "DB::table('orders as o')->select('c.sta~tus')->join('customers as c', 'c.id', '=', 'o.id')->get();",
+            "DB::table('orders as o')->join('customers as c', function ($j) { $j->on('c.id', '=', 'o.id'); })->where('c.sta~tus', 1);",
+            "DB::table('orders')->join('customers', 'a', '=', 'b')->where('customers.sta~tus', 1);",
+        ] {
+            assert_eq!(target(body), "customers", "{body}");
+        }
+        for body in [
+            "$q->whereIn('id', DB::table('orders')->select('id'))->where('sta~tus', 1);",
+            "$q = DB::table('orders'); $q = other(); $q->where('sta~tus', 1);",
+            "$q = DB::table('orders'); $x->map(fn ($q) => $q->where('sta~tus', 1));",
+            "$q = DB::table('orders'); $x->each(function ($q) { $q->where('sta~tus', 1); });",
+            "$q = DB::table('orders'); foreach ($x as $q) { $q->where('sta~tus', 1); }",
+            "DB::table('orders')->where('id', 1)->whereExists(fn ($s) => $s->from('customers as c')->where('c.sta~tus', 1));",
+            "DB::table($name)->where('sta~tus', DB::table('orders'));",
+        ] {
+            assert_eq!(target(body), "none", "{body}");
+        }
     }
 }

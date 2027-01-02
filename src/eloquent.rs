@@ -588,6 +588,286 @@ pub fn is_many(kind: &str) -> bool {
     )
 }
 
+fn parse_table_and_alias(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find(" as ") {
+        let table = trimmed[..pos]
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or(trimmed)
+            .to_owned();
+        let alias = trimmed[pos + 4..].trim().to_owned();
+        if !table.is_empty() && !alias.is_empty() {
+            return (table, Some(alias));
+        }
+    }
+    let table = trimmed.rsplit('.').next().unwrap_or(trimmed).to_owned();
+    (table, None)
+}
+
+fn open_of(tokens: &[Token], close: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (0..=close).rev() {
+        match tokens[i].kind {
+            Kind::Close(_) => depth += 1,
+            Kind::Open(_) => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn close_of(tokens: &[Token], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, t) in tokens.iter().enumerate().skip(open) {
+        match t.kind {
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+fn expression_end(tokens: &[Token], from: usize) -> usize {
+    let mut i = from;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            Kind::Semicolon | Kind::Comma | Kind::Close(_) => return i,
+            Kind::Open(_) => i = close_of(tokens, i),
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+fn has_var(tokens: &[Token], open: usize, var: &str) -> bool {
+    (open..close_of(tokens, open)).any(|i| matches!(&tokens[i].kind, Kind::Var(v) if v == var))
+}
+
+fn function_of_body(tokens: &[Token], body: usize) -> Option<usize> {
+    let mut i = body;
+    while i > 0 {
+        i -= 1;
+        match &tokens[i].kind {
+            Kind::Ident(w) if w.eq_ignore_ascii_case("function") => return Some(i),
+            Kind::Close(')') => i = open_of(tokens, i)?,
+            Kind::Semicolon | Kind::Open(_) | Kind::Close(_) | Kind::Assign => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn variable_scope(tokens: &[Token], var: &str, at: usize) -> Option<usize> {
+    for i in (0..at).filter(|&i| ident(tokens, i).is_some_and(|w| w.eq_ignore_ascii_case("fn"))) {
+        if tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::Open('('))
+            && has_var(tokens, i + 1, var)
+            && at < expression_end(tokens, close_of(tokens, i + 1) + 1)
+        {
+            return None;
+        }
+    }
+    let mut depth = 0usize;
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        match tokens[i].kind {
+            Kind::Close(_) => depth += 1,
+            Kind::Open(_) if depth > 0 => depth -= 1,
+            Kind::Open('{') => {
+                let Some(function) = function_of_body(tokens, i) else {
+                    continue;
+                };
+                let params = (function..i).find(|&k| tokens[k].kind == Kind::Open('('))?;
+                if has_var(tokens, params, var) {
+                    return None;
+                }
+                if params > function + 1 && ident(tokens, params - 1).is_some() {
+                    return Some(function);
+                }
+                let captured = close_of(tokens, params) + 1;
+                if ident(tokens, captured) != Some("use") || !has_var(tokens, captured + 1, var) {
+                    return None;
+                }
+                i = function;
+            }
+            _ => {}
+        }
+    }
+    Some(0)
+}
+
+fn assignment(tokens: &[Token], var: &str, at: usize) -> Option<(usize, usize)> {
+    let scope = variable_scope(tokens, var, at)?;
+    let mut i = at;
+    while i > scope {
+        i -= 1;
+        match &tokens[i].kind {
+            Kind::Close('}') => {
+                if let Some(open) = open_of(tokens, i)
+                    && let Some(function) = function_of_body(tokens, open)
+                {
+                    i = function;
+                }
+            }
+            Kind::Var(v) if v == var => {
+                if i > 0 && ident(tokens, i - 1) == Some("as") {
+                    return None;
+                }
+                if tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::Assign) {
+                    let end = expression_end(tokens, i + 2);
+                    if end <= at {
+                        return Some((i + 2, end));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+type TableAliases = std::collections::BTreeMap<String, String>;
+
+fn table_argument(tokens: &[Token], open: usize) -> Option<(String, Option<String>)> {
+    match &tokens.get(open + 1)?.kind {
+        Kind::Str { value, .. } => {
+            Some(parse_table_and_alias(value)).filter(|(table, _)| !table.is_empty())
+        }
+        _ => None,
+    }
+}
+
+fn table_chain(
+    tokens: &[Token],
+    last: usize,
+    hops: usize,
+) -> Option<(usize, String, TableAliases)> {
+    if hops == 0 {
+        return None;
+    }
+    let mut calls = Vec::new();
+    let mut at = last;
+    let (head, mut base, mut aliases) = loop {
+        match &tokens.get(at)?.kind {
+            Kind::Close(')') => {
+                let open = open_of(tokens, at)?;
+                let Some(name) = open
+                    .checked_sub(1)
+                    .and_then(|n| ident(tokens, n))
+                    .filter(|w| !w.eq_ignore_ascii_case("return"))
+                else {
+                    let (start, table, aliases) = table_chain(tokens, at - 1, hops - 1)?;
+                    if start != open + 1 {
+                        return None;
+                    }
+                    break (open, Some(table), aliases);
+                };
+                calls.push((name, open));
+                let receiver = open.checked_sub(3)?;
+                match tokens[open - 2].kind {
+                    Kind::ObjectOp => at = receiver,
+                    Kind::DoubleColon => {
+                        let class = ident(tokens, receiver)?;
+                        if !short(class).eq_ignore_ascii_case("db") {
+                            return None;
+                        }
+                        break (receiver, None, TableAliases::new());
+                    }
+                    _ => return None,
+                }
+            }
+            Kind::Var(name) => {
+                if calls.iter().any(|(n, _)| n.eq_ignore_ascii_case("table")) {
+                    if name == "this" {
+                        return None;
+                    }
+                    break (at, None, TableAliases::new());
+                }
+                let (from, end) = assignment(tokens, name, at)?;
+                let (start, table, aliases) = table_chain(tokens, end.checked_sub(1)?, hops - 1)?;
+                if start != from {
+                    return None;
+                }
+                break (at, Some(table), aliases);
+            }
+            _ => return None,
+        }
+    };
+    for (name, open) in calls.into_iter().rev() {
+        let is_table = base.is_none() && name.eq_ignore_ascii_case("table");
+        if is_table || is_join(name) {
+            let Some((table, alias)) = table_argument(tokens, open) else {
+                if is_table {
+                    return None;
+                }
+                continue;
+            };
+            if let Some(alias) = alias {
+                aliases.insert(alias, table.clone());
+            }
+            if is_table {
+                base = Some(table);
+            }
+        }
+    }
+    let head = if head > 0 && ident(tokens, head - 1) == Some("clone") {
+        head - 1
+    } else {
+        head
+    };
+    Some((head, base?, aliases))
+}
+
+fn is_join(name: &str) -> bool {
+    ["join", "leftJoin", "rightJoin", "crossJoin"]
+        .iter()
+        .any(|j| name.eq_ignore_ascii_case(j))
+}
+
+pub fn db_table_context(text: &str, call_start: usize) -> Option<(String, TableAliases)> {
+    if !text.contains("table(") {
+        return None;
+    }
+    let tokens = tokenize(text, 0, text.len());
+    let open = tokens
+        .iter()
+        .position(|t| t.start == call_start && t.kind == Kind::Open('('))?;
+    if open < 3 || ident(&tokens, open - 1).is_none() || tokens[open - 2].kind != Kind::ObjectOp {
+        return None;
+    }
+    let (_, table, mut aliases) = table_chain(&tokens, open - 3, 8)?;
+    let mut call = open;
+    loop {
+        if ident(&tokens, call - 1).is_some_and(is_join)
+            && let Some((table, Some(alias))) = table_argument(&tokens, call)
+        {
+            aliases.insert(alias, table);
+        }
+        let next = close_of(&tokens, call) + 1;
+        if tokens.get(next).map(|t| &t.kind) != Some(&Kind::ObjectOp)
+            || tokens.get(next + 2).map(|t| &t.kind) != Some(&Kind::Open('('))
+        {
+            return Some((table, aliases));
+        }
+        call = next + 2;
+    }
+}
+
 pub fn word_span(text: &str, cursor: usize) -> Option<(usize, usize)> {
     let cursor = cursor.min(text.len());
     if !text.is_char_boundary(cursor) {
