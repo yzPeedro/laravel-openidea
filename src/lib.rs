@@ -1158,6 +1158,9 @@ impl Laravel {
             .fqn
             .clone()
             .or_else(|| container::resolve_class_fqn(caller_text, &model.short));
+        if own_class(caller_text).is_some_and(|own| own.short == model.short && own.fqn == fqn) {
+            return self.enclosing_model(project, root, caller_text).is_some();
+        }
         match fqn
             .and_then(|fqn| container::file_for_fqn(project, root, &fqn).map(|file| (fqn, file)))
         {
@@ -8673,6 +8676,12 @@ function query() {
         for body in ["$this->~", "$u = $this; $u->~"] {
             assert_eq!(
                 names("app/Http/Resources/Member.php", resource, body),
+                "",
+                "{body}"
+            );
+            let unsaved = resource.replace("Resources;", "Unsaved;");
+            assert_eq!(
+                names("app/Http/Unsaved/Member.php", &unsaved, body),
                 "",
                 "{body}"
             );
