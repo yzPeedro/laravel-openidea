@@ -221,9 +221,10 @@ impl Laravel {
             key,
             range: lines.range(text, start, end),
         };
-        let prefixes: Vec<String> = crate::modules::psr4(project, root)
-            .into_iter()
-            .map(|(namespace, _)| namespace)
+        let prefixes: Vec<String> = self
+            .psr4(project, root)
+            .iter()
+            .map(|(namespace, _)| namespace.clone())
             .filter(|n| !n.is_empty())
             .collect();
         let cleaned = usages::clean(text, blade);
@@ -375,9 +376,12 @@ impl Laravel {
         if !(usages::indexed(own) || module_file) {
             return edges;
         }
-        let route_files = self.route_files(project, root);
-        let route_file = route_files.holds(own);
-        let route_source = route_files.source(own);
+        let route_file = self.is_route_file(project, root, own);
+        let route_source = if route_file {
+            self.route_files(project, root).source(own)
+        } else {
+            Default::default()
+        };
         let ctx = if route_file || module_file {
             related::Context {
                 route_file,
@@ -412,9 +416,9 @@ impl Laravel {
             return edges;
         }
         let lines = Lines::new(text);
-        let route_files = self.route_files(project, root);
-        if route_files.holds(own) {
-            for route in crate::index::parse_routes_in(text, &route_files.source(own)) {
+        if self.is_route_file(project, root, own) {
+            let source = self.route_files(project, root).source(own);
+            for route in crate::index::parse_routes_in(text, &source) {
                 let Some((class, method)) = &route.action else {
                     continue;
                 };
@@ -538,9 +542,10 @@ impl Laravel {
             range: lines.range(text, start, end),
         };
         let mut definitions = Vec::new();
-        let route_files = self.route_files(project, root);
-        if route_files.holds(own) {
-            definitions.extend(keyrefs::route_definitions(text, &route_files.source(own)));
+        let is_route_file = self.is_route_file(project, root, own);
+        if is_route_file {
+            let source = self.route_files(project, root).source(own);
+            definitions.extend(keyrefs::route_definitions(text, &source));
         } else if keyrefs::config_file(own).is_some() {
             for file in crate::modules::config_prefixes(project, own) {
                 definitions.extend(keyrefs::array_definitions(keyrefs::CONFIG, &file, text));

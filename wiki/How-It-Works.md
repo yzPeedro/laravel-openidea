@@ -68,9 +68,11 @@ The plugin spreads its work to stay inside these limits:
 
 | When | What runs | Budget |
 | --- | --- | --- |
-| First contact with a project (any feature, a file opened, the hub) | Read the framework and start the indexes, as the background task *Indexing the Laravel project* | About 250 ms; an index that has started is finished first |
-| A file opened or an editor focused, while anything is still missing | Continue the indexes, then the project files | Slices of about 250 ms, then 120 ms of file reading |
-| After each batch of events | Rebuild what the changes invalidated, then publish diagnostics | About 250 ms for the whole batch |
+| OpenIDEA starts the plugin | Subscribe to the events and show the status; nothing is indexed yet | None |
+| First use of a feature | Read the framework, as the background task *Indexing the Laravel project*, and build only the index that feature needs | Until it is done |
+| A file opened or an editor focused, while anything is still missing | Continue the indexes, then the project files | About 250 ms in total, at most 120 ms of it reading files; an index that has started is finished first |
+| After each batch of events | Rebuild what the changes invalidated, then publish diagnostics. The findings of a file are reused until a file is saved or changed | About 250 ms for the whole batch |
+| Inlay hints | Look only at the visible lines | None |
 | Gutter markers of an open file | Read a few more project files | 15 ms |
 | A hub section built from code | Read more project files; the section is sent again until all are read | 350 ms each time |
 | *Laravel: Refresh Index* | Rebuild everything, then reread the project files | 1.2 seconds in total, the rest in the background |
