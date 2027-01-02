@@ -8852,4 +8852,40 @@ function query() {
         );
         assert!(offered(&mut plugin));
     }
+
+    #[test]
+    fn columns_complete_in_inserts_column_lists_and_after_the_table_name() {
+        let host = setup();
+        host.add_file(
+            "database/migrations/2024_01_01_create_members_table.php",
+            "<?php\nSchema::create('members', function (Blueprint $table) {\n    $table->string('nick');\n});\n",
+        );
+        host.add_file(
+            "app/Models/Member.php",
+            "<?php\nnamespace App\\Models;\nclass Member extends Model {}\n",
+        );
+        let mut plugin = Laravel::default();
+        for body in [
+            "Member::insert(['~' => 1]);",
+            "Member::upsert([['~' => 1]], ['id']);",
+            "Member::query()->select('id', 'name', '~');",
+            "Member::find(1, ['~']);",
+            "Member::query()->get(['id', '~']);",
+            "Member::query()->where('members.~', 1);",
+            "DB::table('members')->insert(['~' => 1]);",
+            "DB::table('members')->updateOrInsert(['~' => 1]);",
+        ] {
+            let src = format!("<?php\nuse App\\Models\\Member;\n{body}\n");
+            let cursor = src.find('~').unwrap();
+            let src = src.replace('~', "");
+            let found = plugin.completion(&doc("app/X.php", &src), position(&src, cursor), None);
+            assert_eq!(labels(&found), ["nick"], "{body}");
+        }
+        let src = "<?php\nuse App\\Models\\Member;\nMember::query()->where('members.nick', 1);\n";
+        for (needle, line) in [("members.", 1), ("nick", 2)] {
+            let found = plugin.definition(&doc("app/X.php", src), at(src, needle, 2));
+            assert_eq!(found.len(), 1, "{needle}: {found:?}");
+            assert_eq!(found[0].range.start.line, line, "{needle}");
+        }
+    }
 }
