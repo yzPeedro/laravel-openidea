@@ -228,7 +228,7 @@ fn scope_start(text: &str, cursor: usize) -> usize {
     let mut min_depth = 0i32;
     for i in (0..tokens.len()).rev() {
         match &tokens[i].kind {
-            Kind::Close('{') => depth += 1,
+            Kind::Close('}') => depth += 1,
             Kind::Open('{') => {
                 depth -= 1;
                 if depth < min_depth {
@@ -348,12 +348,7 @@ fn short(name: &str) -> String {
         .to_owned()
 }
 
-fn chain_from(
-    text: &str,
-    tokens: &[Token],
-    mut i: usize,
-    end: usize,
-) -> Option<(Base, Vec<String>)> {
+fn chain_from(tokens: &[Token], mut i: usize, end: usize) -> Option<(Base, Vec<String>)> {
     let base = match &tokens.get(i)?.kind {
         Kind::Var(v) if v == "this" => Base::This,
         Kind::Var(v) => Base::Var(v.clone()),
@@ -385,7 +380,6 @@ fn chain_from(
         if tokens.get(i + 2).is_some_and(|t| t.kind == Kind::Open('(')) {
             let close = matching_close(tokens, i + 2, end)?;
             path.push(format!("{name}()"));
-            let _ = text;
             i = close + 1;
         } else {
             path.push(name);
@@ -405,18 +399,6 @@ fn is_double_qmark(text: &str, tokens: &[Token], k: usize) -> bool {
         .is_some_and(|next| is_qmark(text, next) && next.start == tokens[k].end)
 }
 
-fn is_concrete_origin(o: &Option<Origin>) -> bool {
-    o.is_some()
-}
-
-fn merge_branch_origins(left: Option<Origin>, right: Option<Origin>) -> Option<Origin> {
-    if is_concrete_origin(&left) {
-        left
-    } else {
-        right
-    }
-}
-
 fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Option<Origin> {
     let (from, end) = strip_parens(tokens, from, end);
     if from >= end {
@@ -433,12 +415,12 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
                 if is_double_qmark(text, tokens, k) {
                     let left = statement_origin(text, tokens, from, k);
                     let right = statement_origin(text, tokens, k + 2, end);
-                    return merge_branch_origins(left, right);
+                    return left.or(right);
                 }
                 if tokens.get(k + 1).is_some_and(|t| t.kind == Kind::Colon) {
                     let left = statement_origin(text, tokens, from, k);
                     let right = statement_origin(text, tokens, k + 2, end);
-                    return merge_branch_origins(left, right);
+                    return left.or(right);
                 }
                 let mut tdepth = 0usize;
                 let mut bdepth = 0i32;
@@ -462,7 +444,7 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
                             if tdepth == 0 {
                                 let then_o = statement_origin(text, tokens, k + 1, j);
                                 let else_o = statement_origin(text, tokens, j + 1, end);
-                                return merge_branch_origins(then_o, else_o);
+                                return then_o.or(else_o);
                             }
                             tdepth -= 1;
                         }
@@ -502,8 +484,7 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
                 Kind::Close(_) => {
                     if depth == 1 && tok.kind == Kind::Close('}') {
                         if let Some(s) = arm_start.take() {
-                            merged =
-                                merge_branch_origins(merged, statement_origin(text, tokens, s, k));
+                            merged = merged.or_else(|| statement_origin(text, tokens, s, k));
                         }
                         break;
                     }
@@ -514,7 +495,7 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
                 }
                 Kind::Comma if depth == 1 => {
                     if let Some(s) = arm_start.take() {
-                        merged = merge_branch_origins(merged, statement_origin(text, tokens, s, k));
+                        merged = merged.or_else(|| statement_origin(text, tokens, s, k));
                     }
                 }
                 _ => {}
@@ -656,7 +637,7 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
             }),
         };
     }
-    let (base, path) = chain_from(text, tokens, from, end)?;
+    let (base, path) = chain_from(tokens, from, end)?;
     Some(Origin::Chain {
         base,
         path,
@@ -1042,7 +1023,7 @@ fn origin_in_slice(
             && open > from
             && ident(tokens, open - 1) == Some("foreach")
         {
-            if let Some((base, path)) = chain_from(text, tokens, open + 1, as_at) {
+            if let Some((base, path)) = chain_from(tokens, open + 1, as_at) {
                 found = Some(Origin::Chain {
                     base,
                     path,
@@ -1070,9 +1051,11 @@ fn origin_in_slice(
         }
         i += 1;
     }
-    if let (Some(first), Some(last)) = (tokens.get(from), tokens.get(to.saturating_sub(1)))
-        && from < to
-        && let Some(slice) = text.get(first.start..last.end)
+    let start = from
+        .checked_sub(1)
+        .map_or_else(|| tokens.first().map(|t| t.start), |k| Some(tokens[k].end));
+    let end = tokens.get(to).map_or(text.len(), |t| t.start);
+    if let Some(slice) = start.and_then(|start| text.get(start..end))
         && let Some(class) = docblock(slice, var)
     {
         return Some(Origin::Class {
@@ -1085,17 +1068,19 @@ fn origin_in_slice(
 
 pub fn origin(text: &str, cursor: usize, var: &str) -> Option<Origin> {
     let cursor = cursor.min(text.len());
+    let before = &text[..cursor];
     let scope = scope_start(text, cursor);
     let tokens = tokenize(text, scope, cursor);
     let closures = enclosing_closures(&tokens);
     let mut upper = tokens.len();
     for closure in closures.iter().rev() {
-        if let Some(found) = origin_in_slice(text, &tokens, closure.body_start, upper, var, true) {
+        if let Some(found) = origin_in_slice(before, &tokens, closure.body_start, upper, var, true)
+        {
             return Some(found);
         }
         if closure.params.iter().any(|p| p == var) {
             return origin_in_slice(
-                text,
+                before,
                 &tokens,
                 closure.header_start,
                 closure.body_start,
@@ -1108,7 +1093,7 @@ pub fn origin(text: &str, cursor: usize, var: &str) -> Option<Origin> {
         }
         upper = closure.header_start;
     }
-    let found = origin_in_slice(text, &tokens, 0, upper, var, true);
+    let found = origin_in_slice(before, &tokens, 0, upper, var, true);
     if found.is_some() {
         return found;
     }
@@ -1126,6 +1111,24 @@ pub fn origin(text: &str, cursor: usize, var: &str) -> Option<Origin> {
         }
     }
     None
+}
+
+pub fn is_builder_origin(origin: &Origin) -> bool {
+    matches!(origin, Origin::Class { name, many: false } if matches!(
+        name.as_str(),
+        "Builder"
+            | "Relation"
+            | "HasMany"
+            | "HasOne"
+            | "HasManyThrough"
+            | "HasOneThrough"
+            | "BelongsTo"
+            | "BelongsToMany"
+            | "MorphTo"
+            | "MorphOne"
+            | "MorphMany"
+            | "MorphToMany"
+    ))
 }
 
 const RELATED_QUERIES: [&str; 18] = [
@@ -1313,6 +1316,286 @@ pub fn is_many(kind: &str) -> bool {
             | "morphedByMany"
             | "hasManyThrough"
     )
+}
+
+fn parse_table_and_alias(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find(" as ") {
+        let table = trimmed[..pos]
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or(trimmed)
+            .to_owned();
+        let alias = trimmed[pos + 4..].trim().to_owned();
+        if !table.is_empty() && !alias.is_empty() {
+            return (table, Some(alias));
+        }
+    }
+    let table = trimmed.rsplit('.').next().unwrap_or(trimmed).to_owned();
+    (table, None)
+}
+
+fn open_of(tokens: &[Token], close: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in (0..=close).rev() {
+        match tokens[i].kind {
+            Kind::Close(_) => depth += 1,
+            Kind::Open(_) => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn close_of(tokens: &[Token], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, t) in tokens.iter().enumerate().skip(open) {
+        match t.kind {
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+fn expression_end(tokens: &[Token], from: usize) -> usize {
+    let mut i = from;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            Kind::Semicolon | Kind::Comma | Kind::Close(_) => return i,
+            Kind::Open(_) => i = close_of(tokens, i),
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+fn has_var(tokens: &[Token], open: usize, var: &str) -> bool {
+    (open..close_of(tokens, open)).any(|i| matches!(&tokens[i].kind, Kind::Var(v) if v == var))
+}
+
+fn function_of_body(tokens: &[Token], body: usize) -> Option<usize> {
+    let mut i = body;
+    while i > 0 {
+        i -= 1;
+        match &tokens[i].kind {
+            Kind::Ident(w) if w.eq_ignore_ascii_case("function") => return Some(i),
+            Kind::Close(')') => i = open_of(tokens, i)?,
+            Kind::Semicolon | Kind::Open(_) | Kind::Close(_) | Kind::Assign => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn variable_scope(tokens: &[Token], var: &str, at: usize) -> Option<usize> {
+    for i in (0..at).filter(|&i| ident(tokens, i).is_some_and(|w| w.eq_ignore_ascii_case("fn"))) {
+        if tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::Open('('))
+            && has_var(tokens, i + 1, var)
+            && at < expression_end(tokens, close_of(tokens, i + 1) + 1)
+        {
+            return None;
+        }
+    }
+    let mut depth = 0usize;
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        match tokens[i].kind {
+            Kind::Close(_) => depth += 1,
+            Kind::Open(_) if depth > 0 => depth -= 1,
+            Kind::Open('{') => {
+                let Some(function) = function_of_body(tokens, i) else {
+                    continue;
+                };
+                let params = (function..i).find(|&k| tokens[k].kind == Kind::Open('('))?;
+                if has_var(tokens, params, var) {
+                    return None;
+                }
+                if params > function + 1 && ident(tokens, params - 1).is_some() {
+                    return Some(function);
+                }
+                let captured = close_of(tokens, params) + 1;
+                if ident(tokens, captured) != Some("use") || !has_var(tokens, captured + 1, var) {
+                    return None;
+                }
+                i = function;
+            }
+            _ => {}
+        }
+    }
+    Some(0)
+}
+
+fn assignment(tokens: &[Token], var: &str, at: usize) -> Option<(usize, usize)> {
+    let scope = variable_scope(tokens, var, at)?;
+    let mut i = at;
+    while i > scope {
+        i -= 1;
+        match &tokens[i].kind {
+            Kind::Close('}') => {
+                if let Some(open) = open_of(tokens, i)
+                    && let Some(function) = function_of_body(tokens, open)
+                {
+                    i = function;
+                }
+            }
+            Kind::Var(v) if v == var => {
+                if i > 0 && ident(tokens, i - 1) == Some("as") {
+                    return None;
+                }
+                if tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::Assign) {
+                    let end = expression_end(tokens, i + 2);
+                    if end <= at {
+                        return Some((i + 2, end));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+type TableAliases = std::collections::BTreeMap<String, String>;
+
+fn table_argument(tokens: &[Token], open: usize) -> Option<(String, Option<String>)> {
+    match &tokens.get(open + 1)?.kind {
+        Kind::Str { value, .. } => {
+            Some(parse_table_and_alias(value)).filter(|(table, _)| !table.is_empty())
+        }
+        _ => None,
+    }
+}
+
+fn table_chain(
+    tokens: &[Token],
+    last: usize,
+    hops: usize,
+) -> Option<(usize, String, TableAliases)> {
+    if hops == 0 {
+        return None;
+    }
+    let mut calls = Vec::new();
+    let mut at = last;
+    let (head, mut base, mut aliases) = loop {
+        match &tokens.get(at)?.kind {
+            Kind::Close(')') => {
+                let open = open_of(tokens, at)?;
+                let Some(name) = open
+                    .checked_sub(1)
+                    .and_then(|n| ident(tokens, n))
+                    .filter(|w| !w.eq_ignore_ascii_case("return"))
+                else {
+                    let (start, table, aliases) = table_chain(tokens, at - 1, hops - 1)?;
+                    if start != open + 1 {
+                        return None;
+                    }
+                    break (open, Some(table), aliases);
+                };
+                calls.push((name, open));
+                let receiver = open.checked_sub(3)?;
+                match tokens[open - 2].kind {
+                    Kind::ObjectOp => at = receiver,
+                    Kind::DoubleColon => {
+                        let class = ident(tokens, receiver)?;
+                        if !short(class).eq_ignore_ascii_case("db") {
+                            return None;
+                        }
+                        break (receiver, None, TableAliases::new());
+                    }
+                    _ => return None,
+                }
+            }
+            Kind::Var(name) => {
+                if calls.iter().any(|(n, _)| n.eq_ignore_ascii_case("table")) {
+                    if name == "this" {
+                        return None;
+                    }
+                    break (at, None, TableAliases::new());
+                }
+                let (from, end) = assignment(tokens, name, at)?;
+                let (start, table, aliases) = table_chain(tokens, end.checked_sub(1)?, hops - 1)?;
+                if start != from {
+                    return None;
+                }
+                break (at, Some(table), aliases);
+            }
+            _ => return None,
+        }
+    };
+    for (name, open) in calls.into_iter().rev() {
+        let is_table = base.is_none() && name.eq_ignore_ascii_case("table");
+        if is_table || is_join(name) {
+            let Some((table, alias)) = table_argument(tokens, open) else {
+                if is_table {
+                    return None;
+                }
+                continue;
+            };
+            if let Some(alias) = alias {
+                aliases.insert(alias, table.clone());
+            }
+            if is_table {
+                base = Some(table);
+            }
+        }
+    }
+    let head = if head > 0 && ident(tokens, head - 1) == Some("clone") {
+        head - 1
+    } else {
+        head
+    };
+    Some((head, base?, aliases))
+}
+
+fn is_join(name: &str) -> bool {
+    ["join", "leftJoin", "rightJoin", "crossJoin"]
+        .iter()
+        .any(|j| name.eq_ignore_ascii_case(j))
+}
+
+pub fn db_table_context(text: &str, call_start: usize) -> Option<(String, TableAliases)> {
+    if !text.contains("table(") {
+        return None;
+    }
+    let tokens = tokenize(text, 0, text.len());
+    let open = tokens
+        .iter()
+        .position(|t| t.start == call_start && t.kind == Kind::Open('('))?;
+    if open < 3 || ident(&tokens, open - 1).is_none() || tokens[open - 2].kind != Kind::ObjectOp {
+        return None;
+    }
+    let (_, table, mut aliases) = table_chain(&tokens, open - 3, 8)?;
+    let mut call = open;
+    loop {
+        if ident(&tokens, call - 1).is_some_and(is_join)
+            && let Some((table, Some(alias))) = table_argument(&tokens, call)
+        {
+            aliases.insert(alias, table);
+        }
+        let next = close_of(&tokens, call) + 1;
+        if tokens.get(next).map(|t| &t.kind) != Some(&Kind::ObjectOp)
+            || tokens.get(next + 2).map(|t| &t.kind) != Some(&Kind::Open('('))
+        {
+            return Some((table, aliases));
+        }
+        call = next + 2;
+    }
 }
 
 pub fn word_span(text: &str, cursor: usize) -> Option<(usize, usize)> {
@@ -1573,7 +1856,7 @@ pub fn query_aggregates(text: &str, cursor: usize, var: &str) -> Vec<(String, St
     out
 }
 
-fn parse_phpdoc_property_line(line: &str) -> Option<(String, String, usize)> {
+fn parse_phpdoc_property_line(line: &str) -> Option<(String, String, usize, bool)> {
     let trimmed_start = line
         .find(|c: char| !c.is_whitespace())
         .unwrap_or(line.len());
@@ -1610,7 +1893,12 @@ fn parse_phpdoc_property_line(line: &str) -> Option<(String, String, usize)> {
                     let ty = rest_trimmed[..tok_start].trim();
                     let ty = if ty.is_empty() { "mixed" } else { ty };
                     let name_offset = trimmed_start + rest_offset + tok_start + 1;
-                    return Some((name.to_owned(), ty.to_owned(), name_offset));
+                    return Some((
+                        name.to_owned(),
+                        ty.to_owned(),
+                        name_offset,
+                        tag == "@property",
+                    ));
                 }
                 byte_in_rest += tok_len;
             }
@@ -1620,11 +1908,192 @@ fn parse_phpdoc_property_line(line: &str) -> Option<(String, String, usize)> {
     None
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdeHelperProp {
+    pub name: String,
+    pub ty: String,
+    pub column: bool,
+    pub range: openidea_plugin::Range,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IdeHelperIndex {
+    by_fqn: std::collections::BTreeMap<String, Vec<IdeHelperProp>>,
+    by_short: std::collections::BTreeMap<String, Vec<IdeHelperProp>>,
+}
+
+fn parse_ide_helper_class_name(trimmed: &str) -> Option<&str> {
+    let mut rest = trimmed;
+    loop {
+        if let Some(word) = ["abstract", "final", "readonly"]
+            .into_iter()
+            .find(|w| rest.starts_with(w))
+        {
+            let after = &rest[word.len()..];
+            if after.starts_with(|c: char| c.is_whitespace()) {
+                rest = after.trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    let after_class = rest.strip_prefix("class")?;
+    if !after_class.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let name_part = after_class.trim_start();
+    let end = name_part
+        .char_indices()
+        .find(|(_, c)| !is_word(*c))
+        .map_or(name_part.len(), |(i, _)| i);
+    let name = &name_part[..end];
+    (!name.is_empty()).then_some(name)
+}
+
+fn parse_ide_helper_namespace(trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("namespace")?;
+    let first = rest.chars().next()?;
+    if !(first.is_whitespace() || first == '{' || first == ';') {
+        return None;
+    }
+    let end = rest.find(['{', ';'])?;
+    Some(rest[..end].trim().trim_start_matches('\\').to_owned())
+}
+
+impl IdeHelperIndex {
+    pub fn parse(text: &str) -> Self {
+        let mut index = Self::default();
+        let mut cur_line = 0u32;
+        let mut cur_ns = String::new();
+        let mut in_doc = false;
+        let mut doc_just_closed = false;
+        let mut pending: Vec<IdeHelperProp> = Vec::new();
+
+        let record_class =
+            |index: &mut Self, cur_ns: &str, cls_name: &str, pending: &mut Vec<IdeHelperProp>| {
+                if pending.is_empty() {
+                    return;
+                }
+                let short = cls_name.strip_prefix("IdeHelper").unwrap_or(cls_name);
+                let fqn = if cur_ns.is_empty() {
+                    short.to_owned()
+                } else {
+                    format!("{cur_ns}\\{short}")
+                };
+                let props = std::mem::take(pending);
+                let short_key = short.to_ascii_lowercase();
+                index
+                    .by_short
+                    .entry(short_key)
+                    .or_insert_with(|| props.clone());
+                let fqn_entry = index.by_fqn.entry(fqn.to_ascii_lowercase()).or_default();
+                for prop in props {
+                    let lower = prop.name.to_ascii_lowercase();
+                    if !fqn_entry
+                        .iter()
+                        .any(|p| p.name.to_ascii_lowercase() == lower)
+                    {
+                        fqn_entry.push(prop);
+                    }
+                }
+            };
+
+        let push_prop =
+            |pending: &mut Vec<IdeHelperProp>, line: &str, line_base_byte: usize, cur_line: u32| {
+                let slice = &line[line_base_byte..];
+                let Some((name, ty, rel_off, column)) = parse_phpdoc_property_line(slice) else {
+                    return;
+                };
+                let byte_in_line = line_base_byte + rel_off;
+                let col_start: u32 = line[..byte_in_line]
+                    .chars()
+                    .map(|c| c.len_utf16() as u32)
+                    .sum();
+                let col_end = col_start + name.chars().map(|c| c.len_utf16() as u32).sum::<u32>();
+                pending.push(IdeHelperProp {
+                    name,
+                    ty,
+                    column,
+                    range: openidea_plugin::Range::new(
+                        openidea_plugin::Position::new(cur_line, col_start),
+                        openidea_plugin::Position::new(cur_line, col_end),
+                    ),
+                });
+            };
+
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim();
+            if !in_doc {
+                if let Some(ns) = parse_ide_helper_namespace(trimmed) {
+                    cur_ns = ns;
+                    pending.clear();
+                    doc_just_closed = false;
+                } else if let Some(open_pos) = line.find("/**") {
+                    pending.clear();
+                    doc_just_closed = false;
+                    let after_open = open_pos + 3;
+                    if let Some(close_rel) = line[after_open..].find("*/") {
+                        let doc_end = after_open + close_rel;
+                        push_prop(&mut pending, &line[..doc_end], after_open, cur_line);
+                        let tail = line[doc_end + 2..].trim();
+                        if let Some(cls_name) = parse_ide_helper_class_name(tail) {
+                            record_class(&mut index, &cur_ns, cls_name, &mut pending);
+                            doc_just_closed = false;
+                        } else {
+                            doc_just_closed = true;
+                        }
+                    } else {
+                        push_prop(&mut pending, line, after_open, cur_line);
+                        in_doc = true;
+                    }
+                } else if doc_just_closed {
+                    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[")
+                    {
+                        doc_just_closed = true;
+                    } else if let Some(cls_name) = parse_ide_helper_class_name(trimmed) {
+                        record_class(&mut index, &cur_ns, cls_name, &mut pending);
+                        doc_just_closed = false;
+                    } else {
+                        pending.clear();
+                        doc_just_closed = false;
+                    }
+                }
+            } else if let Some(close_pos) = line.find("*/") {
+                push_prop(&mut pending, &line[..close_pos], 0, cur_line);
+                in_doc = false;
+                let tail = line[close_pos + 2..].trim();
+                if let Some(cls_name) = parse_ide_helper_class_name(tail) {
+                    record_class(&mut index, &cur_ns, cls_name, &mut pending);
+                    doc_just_closed = false;
+                } else {
+                    doc_just_closed = true;
+                }
+            } else {
+                push_prop(&mut pending, line, 0, cur_line);
+            }
+            cur_line += 1;
+        }
+        index
+    }
+
+    pub fn get(&self, fqn: &str, short: &str) -> &[IdeHelperProp] {
+        let clean = fqn.trim_start_matches('\\');
+        if clean.contains('\\')
+            && let Some(props) = self.by_fqn.get(&clean.to_ascii_lowercase())
+        {
+            return props;
+        }
+        self.by_short
+            .get(&short.to_ascii_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 pub fn phpdoc_properties(text: &str) -> Vec<(String, String, usize)> {
     let mut out = Vec::new();
     let mut offset = 0usize;
     for line in text.split_inclusive('\n') {
-        if let Some((name, ty, rel_off)) = parse_phpdoc_property_line(line) {
+        if let Some((name, ty, rel_off, _)) = parse_phpdoc_property_line(line) {
             out.push((name, ty, offset + rel_off));
         }
         offset += line.len();
@@ -1925,6 +2394,81 @@ mod tests {
         );
         assert_eq!(origin(&text, cursor, "product"), class("Product", false));
         assert_eq!(origin(&text, cursor, "fresh"), class("Review", false));
+    }
+
+    #[test]
+    fn ide_helper_index_parses_namespaces_idehelper_prefix_and_utf16_ranges() {
+        let helper = "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $wrong_ns\n     */\n    class WorkOrder extends \\Eloquent {}\n}\nnamespace App\\Entities {\n    /**\n     * 中文注释说明\n     * @property int $id 主键\n     * @property-read string $content 内容\n     * @property-write int $wms_visible 可见性\n     */\n    final class WorkOrder extends \\Eloquent {}\n\n    #[AllowDynamicProperties]\n    /** @property string $status 状态 */\n    class IdeHelperOrder {}\n}\nnamespace App\\Legacy;\n/**\n * @property string $legacy_code\n */\nclass LegacyOrder {}\nnamespace {\n    /** @property string $global_col */\n    class GlobalModel {}\n}\n";
+        let index = IdeHelperIndex::parse(helper);
+
+        let entity_props = index.get("App\\Entities\\WorkOrder", "WorkOrder");
+        assert_eq!(
+            entity_props
+                .iter()
+                .map(|p| (p.name.as_str(), p.ty.as_str()))
+                .collect::<Vec<_>>(),
+            [("id", "int"), ("content", "string"), ("wms_visible", "int")]
+        );
+        let line11 = helper.lines().nth(11).unwrap();
+        let expected_col: u32 = line11[..line11.find("id").unwrap()]
+            .chars()
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        assert_eq!(
+            entity_props[0].range,
+            openidea_plugin::Range::new(
+                openidea_plugin::Position::new(11, expected_col),
+                openidea_plugin::Position::new(11, expected_col + 2),
+            )
+        );
+        let line12 = helper.lines().nth(12).unwrap();
+        let expected_content_col: u32 = line12[..line12.find("content").unwrap()]
+            .chars()
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        assert_eq!(
+            entity_props[1].range,
+            openidea_plugin::Range::new(
+                openidea_plugin::Position::new(12, expected_content_col),
+                openidea_plugin::Position::new(12, expected_content_col + 7),
+            )
+        );
+
+        let wrong_ns_props = index.get("App\\Models\\WorkOrder", "WorkOrder");
+        assert_eq!(
+            wrong_ns_props
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "wrong_ns"]
+        );
+
+        let order_props = index.get("App\\Entities\\Order", "Order");
+        assert_eq!(
+            order_props
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["status"]
+        );
+
+        let legacy_props = index.get("App\\Legacy\\LegacyOrder", "LegacyOrder");
+        assert_eq!(
+            legacy_props
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["legacy_code"]
+        );
+
+        let global_props = index.get("GlobalModel", "GlobalModel");
+        assert_eq!(
+            global_props
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["global_col"]
+        );
     }
 
     #[test]

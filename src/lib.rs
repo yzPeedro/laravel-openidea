@@ -85,7 +85,7 @@ const MAX_COMPLETIONS: usize = 500;
 const STATUS_ID: &str = "laravel";
 const USAGE_FILES: usize = 300;
 const MANY_CHANGES: usize = 200;
-const WATCHED: [&str; 17] = [
+const WATCHED: [&str; 18] = [
     "app/**",
     "routes/**",
     "config/**",
@@ -101,9 +101,15 @@ const WATCHED: [&str; 17] = [
     "composer.lock",
     "vendor/composer/installed.json",
     "modules_statuses.json",
+    "_ide_helper_models.php",
     ".env",
     ".env.example",
 ];
+
+fn is_ide_helper_models(path: &str) -> bool {
+    let p = path.replace('\\', "/");
+    p == "_ide_helper_models.php" || p.ends_with("/_ide_helper_models.php")
+}
 
 pub(crate) fn scope_name(method: &resources::Method) -> Option<String> {
     if let Some(rest) = method.name.strip_prefix("scope")
@@ -147,6 +153,7 @@ pub struct Laravel {
     stamps: BTreeMap<String, Option<(u64, Option<u64>)>>,
     statuses: BTreeMap<String, String>,
     route_files: BTreeMap<String, std::rc::Rc<routefiles::RouteFiles>>,
+    ide_helper: BTreeMap<String, Option<std::rc::Rc<eloquent::IdeHelperIndex>>>,
 }
 
 const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -433,6 +440,12 @@ const TAGS: [(&str, RefKind); 2] = [
     ("<livewire:", RefKind::Livewire),
 ];
 
+fn own_class(text: &str) -> Option<ModelRef> {
+    let class = scope_of(text).class?;
+    let fqn = container::resolve_class_fqn(text, &class);
+    Some(ModelRef::from_parts(class, fqn))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ModelRef {
     short: String,
@@ -576,6 +589,7 @@ impl Laravel {
         self.originals.clear();
         self.live.clear();
         self.route_files.clear();
+        self.ide_helper.clear();
         self.cache.clear();
     }
 
@@ -602,6 +616,9 @@ impl Laravel {
         self.facts_cache.clear();
         self.live.remove(path);
         self.stamps.remove(path);
+        if is_ide_helper_models(path) {
+            self.ide_helper.remove(&root);
+        }
         if path.replace('\\', "/").ends_with("/composer.lock")
             && self.statuses.remove(&root).is_some()
         {
@@ -1123,6 +1140,35 @@ impl Laravel {
         out
     }
 
+    fn is_model(
+        &mut self,
+        project: &Project,
+        root: &str,
+        caller_text: &str,
+        model: &ModelRef,
+    ) -> bool {
+        let indexed: Vec<String> = self
+            .cache
+            .get(RefKind::Model, project, root)
+            .iter()
+            .filter(|e| e.key == model.short)
+            .map(|e| e.location.path.clone())
+            .collect();
+        let fqn = model
+            .fqn
+            .clone()
+            .or_else(|| container::resolve_class_fqn(caller_text, &model.short));
+        match fqn
+            .and_then(|fqn| container::file_for_fqn(project, root, &fqn).map(|file| (fqn, file)))
+        {
+            Some((fqn, (rel, src))) => {
+                indexed.contains(&project::join(root, &rel))
+                    || container::is_eloquent_class(project, root, &fqn, &src)
+            }
+            None => !indexed.is_empty(),
+        }
+    }
+
     fn model_source(
         &mut self,
         project: &Project,
@@ -1234,18 +1280,11 @@ impl Laravel {
         if depth > 4 {
             return None;
         }
-        let models: BTreeSet<String> = self
-            .cache
-            .get(RefKind::Model, project, root)
-            .iter()
-            .map(|e| e.key.clone())
-            .collect();
         let (mut current, mut shape) = match base {
-            eloquent::Base::This => {
-                let scope = scope_of(text);
-                let class = scope.class?;
-                (ModelRef::new(&class), Shape::Model)
-            }
+            eloquent::Base::This => match self.enclosing_model(project, root, text) {
+                Some(model) => (model, Shape::Model),
+                None => (own_class(text)?, Shape::Model),
+            },
             eloquent::Base::AuthUser => (ModelRef::new("User"), Shape::Model),
             eloquent::Base::Static(class) => {
                 let class = if matches!(class.as_str(), "static" | "self") {
@@ -1255,52 +1294,41 @@ impl Laravel {
                 };
                 (ModelRef::new(&class), Shape::Query)
             }
-            eloquent::Base::Var(var) => {
-                let from_closure = eloquent::closure_param(text, cursor, var).and_then(|param| {
-                    let model = self.closure_model(project, root, text, &param, depth + 1)?;
-                    Some((
-                        model,
+            eloquent::Base::Var(var) => match eloquent::origin(text, cursor, var)
+                .filter(|origin| !eloquent::is_builder_origin(origin))
+            {
+                Some(eloquent::Origin::Class { name, many }) => (
+                    ModelRef::new(&name),
+                    if many { Shape::Many } else { Shape::Model },
+                ),
+                Some(eloquent::Origin::Query { name }) => (ModelRef::new(&name), Shape::Query),
+                Some(eloquent::Origin::Chain {
+                    base,
+                    path,
+                    element,
+                }) => {
+                    let (model, inner) =
+                        self.chain_of(project, root, (text, cursor), &base, &path, depth + 1)?;
+                    match (element, inner) {
+                        (true, Shape::Many) => (model, Shape::Model),
+                        (true, _) => return None,
+                        (false, shape) => (model, shape),
+                    }
+                }
+                None => {
+                    let param = eloquent::closure_param(text, cursor, var)?;
+                    (
+                        self.closure_model(project, root, text, &param, depth + 1)?,
                         if param.builder {
                             Shape::Query
                         } else {
                             Shape::Model
                         },
-                    ))
-                });
-                if let Some(found) = from_closure {
-                    found
-                } else {
-                    match eloquent::origin(text, cursor, var)? {
-                        eloquent::Origin::Class { name, many } => (
-                            ModelRef::new(&name),
-                            if many { Shape::Many } else { Shape::Model },
-                        ),
-                        eloquent::Origin::Query { name } => (ModelRef::new(&name), Shape::Query),
-                        eloquent::Origin::Chain {
-                            base,
-                            path,
-                            element,
-                        } => {
-                            let (model, inner) = self.chain_of(
-                                project,
-                                root,
-                                (text, cursor),
-                                &base,
-                                &path,
-                                depth + 1,
-                            )?;
-                            match (element, inner) {
-                                (true, Shape::Many) => (model, Shape::Model),
-                                (true, _) => return None,
-                                (false, shape) => (model, shape),
-                            }
-                        }
-                    }
+                    )
                 }
-            }
+            },
         };
-        let mut is_model = models.contains(&current.short)
-            || self.model_source(project, root, text, &current).is_some();
+        let mut is_model = self.is_model(project, root, text, &current);
         if !is_model && path.is_empty() {
             return None;
         }
@@ -1330,9 +1358,7 @@ impl Laravel {
                     )
                 };
                 let candidate = ModelRef::new(&next_fqn);
-                if models.contains(&candidate.short)
-                    || self.model_source(project, root, text, &candidate).is_some()
-                {
+                if self.is_model(project, root, text, &candidate) {
                     current = candidate;
                     shape = if many { Shape::Many } else { Shape::Model };
                     is_model = true;
@@ -1395,7 +1421,7 @@ impl Laravel {
                 if let Some(m) = self.enclosing_model(project, root, text) {
                     m
                 } else if !steps.is_empty() {
-                    ModelRef::new(&scope_of(text).class?)
+                    own_class(text)?
                 } else {
                     return None;
                 }
@@ -1426,14 +1452,7 @@ impl Laravel {
             }
             None => ModelRef::new(head),
         };
-        let is_model_ref = |this: &mut Self, model: &ModelRef| {
-            this.cache
-                .get(RefKind::Model, project, root)
-                .iter()
-                .any(|e| e.key == model.short)
-                || this.model_source(project, root, text, model).is_some()
-        };
-        let mut is_model = is_model_ref(self, &current);
+        let mut is_model = self.is_model(project, root, text, &current);
         let mut cur_fqn = if !is_model {
             if steps.is_empty() {
                 return None;
@@ -1457,7 +1476,7 @@ impl Laravel {
                         container::resolve_property_type_seeded(project, root, &cur_fqn, step, seed)
                     })?;
                 let candidate = ModelRef::new(&next_fqn);
-                if is_model_ref(self, &candidate) {
+                if self.is_model(project, root, text, &candidate) {
                     current = candidate;
                     is_model = true;
                 } else {
@@ -1508,6 +1527,9 @@ impl Laravel {
             return;
         };
         let Some((head, steps)) = php::chain(&tokens, open) else {
+            if let Some((table, _)) = eloquent::db_table_context(text, arg.call_start) {
+                arg.head = Some(format!("@table:{table}"));
+            }
             return;
         };
         if !head.starts_with('$') && steps.is_empty() || head == "$this" {
@@ -1517,7 +1539,100 @@ impl Laravel {
             self.head_model(project, root, (text, arg.call_start), &head, &steps, 0)
         {
             arg.head = Some(model.short);
+        } else if let Some((table, _)) = eloquent::db_table_context(text, arg.call_start) {
+            arg.head = Some(format!("@table:{table}"));
         }
+    }
+
+    fn resolve_table_alias(text: &str, call_start: usize, want: &mut Want) {
+        if let Want::Columns {
+            model: None,
+            table: Some(t),
+        } = want
+            && let Some((_, aliases)) = eloquent::db_table_context(text, call_start)
+            && let Some(real) = aliases.get(t.as_str())
+        {
+            *t = real.clone();
+        }
+    }
+
+    pub(crate) fn ide_helper_index(
+        &mut self,
+        project: &Project,
+        root: &str,
+    ) -> Option<std::rc::Rc<eloquent::IdeHelperIndex>> {
+        if let Some(cached) = self.ide_helper.get(root) {
+            return cached.clone();
+        }
+        let parsed = project
+            .read_file("_ide_helper_models.php")
+            .ok()
+            .map(|text| std::rc::Rc::new(eloquent::IdeHelperIndex::parse(&text)));
+        self.ide_helper.insert(root.to_owned(), parsed.clone());
+        parsed
+    }
+
+    fn ide_helper_columns_for(
+        &mut self,
+        project: &Project,
+        root: &str,
+        model: &str,
+        existing: &BTreeSet<String>,
+        members: bool,
+    ) -> Vec<Entry> {
+        let Some(index) = self.ide_helper_index(project, root) else {
+            return Vec::new();
+        };
+        let fqn = self
+            .model_fqn(project, root, model)
+            .unwrap_or_else(|| model.to_owned());
+        let rel_prefix = format!("{model}.");
+        let relations: BTreeSet<String> = self
+            .cache
+            .get(RefKind::Relation, project, root)
+            .iter()
+            .filter_map(|e| e.key.strip_prefix(&rel_prefix))
+            .map(|r| r.to_ascii_lowercase())
+            .collect();
+        let abs_path = project::join(root, "_ide_helper_models.php");
+        let mut out = Vec::new();
+        for prop in index.get(&fqn, model) {
+            let lower = prop.name.to_ascii_lowercase();
+            if relations.contains(&lower) || existing.contains(&lower) || !members && !prop.column {
+                continue;
+            }
+            let detail = if prop.ty.is_empty() {
+                "_ide_helper_models".to_owned()
+            } else {
+                format!("{} · _ide_helper_models", prop.ty)
+            };
+            out.push(Entry::new(
+                prop.name.clone(),
+                Some(detail),
+                &abs_path,
+                prop.range,
+            ));
+        }
+        out
+    }
+
+    fn model_columns(
+        &mut self,
+        project: &Project,
+        root: &str,
+        model: Option<&str>,
+        table: Option<&str>,
+        members: bool,
+    ) -> Vec<Entry> {
+        let mut entries = table
+            .map(|t| self.prefixed(RefKind::Column, project, root, t))
+            .unwrap_or_default();
+        if let Some(model) = model {
+            let existing: BTreeSet<String> =
+                entries.iter().map(|e| e.key.to_ascii_lowercase()).collect();
+            entries.extend(self.ide_helper_columns_for(project, root, model, &existing, members));
+        }
+        entries
     }
 
     fn model_text(&mut self, project: &Project, root: &str, model: &str) -> Option<String> {
@@ -1574,14 +1689,28 @@ impl Laravel {
         {
             return Some(object_items(&members, typed, replace));
         }
-        let (model, shape) = self.chain_of(
+        let (model, shape) = match self.chain_of(
             project,
             root,
             (&doc.text, cursor),
             &access.base,
             &access.path,
             0,
-        )?;
+        ) {
+            Some(found) => found,
+            None => {
+                if access.path.is_empty()
+                    && let eloquent::Base::Var(var) = &access.base
+                    && let Some(eloquent::Origin::Class { name, many: false }) =
+                        eloquent::origin(&doc.text, cursor, var)
+                    && let Some(fields) =
+                        container::form_request_fields(project, root, &doc.text, &name)
+                {
+                    return Some(items(RefKind::Column, &fields, typed, replace));
+                }
+                return None;
+            }
+        };
         match shape {
             Shape::Many => {
                 let framework = self.cache.framework(root);
@@ -1657,26 +1786,27 @@ impl Laravel {
             .map(|(_, _, s)| s.clone())
             .or_else(|| self.model_text(project, root, &model.short))
             .unwrap_or_default();
-        if let Some(table) = self.model_table(project, root, &model.short) {
-            let columns: Vec<Entry> = self
-                .prefixed(RefKind::Column, project, root, &table)
-                .into_iter()
-                .map(|e| {
-                    seen_cols.insert(e.key.to_ascii_lowercase());
-                    let cast = casts::resolve(project, root, &model_text, &e.key);
-                    match (cast, e.detail.as_deref()) {
-                        (Some(c), Some(d)) => Entry {
-                            detail: Some(format!("{d} → {}", c.label)),
-                            ..e
-                        },
-                        (Some(c), None) => Entry {
-                            detail: Some(c.label),
-                            ..e
-                        },
-                        (None, _) => e,
-                    }
-                })
-                .collect();
+        let table = self.model_table(project, root, &model.short);
+        let columns: Vec<Entry> = self
+            .model_columns(project, root, Some(&model.short), table.as_deref(), true)
+            .into_iter()
+            .map(|e| {
+                seen_cols.insert(e.key.to_ascii_lowercase());
+                let cast = casts::resolve(project, root, &model_text, &e.key);
+                match (cast, e.detail.as_deref()) {
+                    (Some(c), Some(d)) => Entry {
+                        detail: Some(format!("{d} → {}", c.label)),
+                        ..e
+                    },
+                    (Some(c), None) => Entry {
+                        detail: Some(c.label),
+                        ..e
+                    },
+                    (None, _) => e,
+                }
+            })
+            .collect();
+        if !columns.is_empty() {
             out.extend(items(RefKind::Column, &columns, typed, replace));
         }
         let mut relations: Vec<Entry> = self
@@ -1880,7 +2010,10 @@ impl Laravel {
             return None;
         }
         let own = project::rel(root, &doc.path).replace('\\', "/");
-        let file = keyrefs::config_file(&own)?;
+        let prefixes = modules::config_prefixes(project, &own);
+        if prefixes.is_empty() {
+            return None;
+        }
         let bytes = doc.text.as_bytes();
         let keys = php::array_keys(&php::tokenize(&doc.text, 0, doc.text.len()));
         let key = keys.into_iter().find(|k| {
@@ -1892,21 +2025,35 @@ impl Laravel {
             let from = k.start - usize::from(quoted);
             from <= cursor && cursor <= k.end
         })?;
-        let full_key = format!("{file}.{}", key.path);
+        let module_root = modules::place(&own).map(|p| p.root);
         if !self.usages_ready(root) {
+            if let Some(module_root) = module_root {
+                let prefix = format!("{module_root}/");
+                self.store(root).prioritize_prefix(project, root, &prefix);
+            }
             self.read_project(project, root, std::time::Duration::from_millis(20));
         }
-        let top = file.rsplit('.').next().unwrap_or(file.as_str());
-        self.store(root)
-            .ensure_vendor_config_usages(project, root, top);
-        let mut found = self.store(root).config_usages(root, &full_key, &own);
-        let prefix = format!("{full_key}.");
-        for (used, range) in projectfiles::extract_config_usages(&own, &doc.text) {
-            if used == full_key || used.starts_with(&prefix) {
-                found.push(Location {
-                    path: doc.path.clone(),
-                    range,
-                });
+        if module_root.is_none() {
+            let top = prefixes[0]
+                .rsplit('.')
+                .next()
+                .unwrap_or(prefixes[0].as_str());
+            self.store(root)
+                .ensure_vendor_config_usages(project, root, top);
+        }
+        let self_usages = projectfiles::extract_config_usages(&own, &doc.text);
+        let mut found = Vec::new();
+        for file in &prefixes {
+            let full_key = format!("{file}.{}", key.path);
+            found.extend(self.store(root).config_usages(root, &full_key, &own));
+            let prefix = format!("{full_key}.");
+            for (used, range) in &self_usages {
+                if used == &full_key || used.starts_with(&prefix) {
+                    found.push(Location {
+                        path: doc.path.clone(),
+                        range: *range,
+                    });
+                }
             }
         }
         found.sort_by(|a, b| {
@@ -2208,14 +2355,29 @@ impl Laravel {
     ) -> Option<Vec<Location>> {
         let access = eloquent::access_at(&doc.text, cursor, true)?;
         let word = doc.text[access.start..access.end].to_owned();
-        let (model, many) = self.model_of(
+        let (model, many) = match self.model_of(
             project,
             root,
             (&doc.text, cursor),
             &access.base,
             &access.path,
             0,
-        )?;
+        ) {
+            Some(found) => found,
+            None => {
+                if access.path.is_empty()
+                    && let eloquent::Base::Var(var) = &access.base
+                    && let Some(eloquent::Origin::Class { name, many: false }) =
+                        eloquent::origin(&doc.text, cursor, var)
+                    && let Some(fields) =
+                        container::form_request_fields(project, root, &doc.text, &name)
+                    && let Some(entry) = fields.into_iter().find(|e| e.key == word)
+                {
+                    return Some(vec![entry.location]);
+                }
+                return None;
+            }
+        };
         if many {
             return None;
         }
@@ -2258,6 +2420,15 @@ impl Laravel {
             if !found.is_empty() {
                 return Some(found);
             }
+        }
+        let fallback: Vec<Location> = self
+            .ide_helper_columns_for(project, root, &model.short, &BTreeSet::new(), true)
+            .into_iter()
+            .filter(|e| e.key == word && !e.location.path.is_empty())
+            .map(|e| e.location)
+            .collect();
+        if !fallback.is_empty() {
+            return Some(fallback);
         }
         if let Some((owner_fqn, _, _)) = self.model_source(project, root, &doc.text, &model)
             && let Some(loc) = container::find_member_in_fqn(project, root, &owner_fqn, &word, true)
@@ -2471,9 +2642,8 @@ impl Laravel {
                 let table = table
                     .clone()
                     .or_else(|| self.model_table(project, root, model.as_deref()?));
-                let entries = table
-                    .map(|t| self.prefixed(RefKind::Column, project, root, &t))
-                    .unwrap_or_default();
+                let entries =
+                    self.model_columns(project, root, model.as_deref(), table.as_deref(), false);
                 (RefKind::Column, entries)
             }
             Want::Relations { model, path } => {
@@ -2486,8 +2656,10 @@ impl Laravel {
             Want::RelationColumns { model, path } => {
                 let entries = self
                     .walk_relations(project, root, model, path)
-                    .and_then(|m| self.model_table(project, root, &m))
-                    .map(|t| self.prefixed(RefKind::Column, project, root, &t))
+                    .map(|m| {
+                        let table = self.model_table(project, root, &m);
+                        self.model_columns(project, root, Some(&m), table.as_deref(), false)
+                    })
                     .unwrap_or_default();
                 (RefKind::Column, entries)
             }
@@ -2519,7 +2691,10 @@ impl Laravel {
             self.infer_head(project, root, &doc.text, &mut arg);
         }
         let scope = scope_of(&doc.text);
-        let seg = refs::segment(&arg, cursor.checked_sub(arg.start)?, &scope)?;
+        let mut seg = refs::segment(&arg, cursor.checked_sub(arg.start)?, &scope)?;
+        if !blade {
+            Self::resolve_table_alias(&doc.text, arg.call_start, &mut seg.want);
+        }
         let key = arg
             .value
             .get(seg.start..seg.end)
@@ -3119,13 +3294,28 @@ impl Providers for Laravel {
         at: Position,
         _trigger: Option<&str>,
     ) -> Vec<CompletionItem> {
-        let Some((project, root)) = self.laravel_project(&doc.path) else {
+        let Some((project, root)) = self.laravel_project_fast(&doc.path) else {
             return Vec::new();
         };
-        self.unreported_changes(&project, &root);
         let Some(cursor) = offset(&doc.text, at) else {
             return Vec::new();
         };
+        let blade = is_blade(&doc.path);
+        if php::open_arg_at(&doc.text, blade, cursor).is_none()
+            && let Some((members, start)) =
+                container::members_at(&project, &root, &doc.text, cursor)
+        {
+            let replace = Range::new(position(&doc.text, start), at);
+            let out = object_items(&members, &doc.text[start..cursor], replace);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        if !self.cache.has_framework(&root) {
+            let _task = host::begin_task("Indexing the Laravel project", false);
+            self.warm_up(&project, &root, COLD_BUDGET);
+        }
+        self.unreported_changes(&project, &root);
         if is_env_file(&doc.path) {
             return self.env_completion(&project, &root, doc, cursor, at);
         }
@@ -3154,7 +3344,6 @@ impl Providers for Laravel {
                 );
             }
         }
-        let blade = is_blade(&doc.path);
         if !blade
             && doc.path.ends_with(".php")
             && let Some(start) = namespaces::typed_at(&doc.text, cursor)
@@ -3275,9 +3464,12 @@ impl Providers for Laravel {
         }
         let scope = scope_of(&doc.text);
         let within = cursor - arg.start;
-        let Some(seg) = refs::segment(&arg, within, &scope) else {
+        let Some(mut seg) = refs::segment(&arg, within, &scope) else {
             return Vec::new();
         };
+        if !blade {
+            Self::resolve_table_alias(&doc.text, arg.call_start, &mut seg.want);
+        }
         let (kind, entries) = self.resolve(&seg.want, &project, &root, doc);
         let start = (arg.start + seg.start).min(cursor);
         let quote = doc.text[..arg.start]
@@ -3541,6 +3733,7 @@ impl Laravel {
             "refresh-index" => {
                 self.cache.clear();
                 self.projects.clear();
+                self.ide_helper.clear();
                 let project = ctx.project().ok_or("open a Laravel project first")?;
                 let root = project.root()?;
                 if !project::is_laravel(&project) {
@@ -3661,6 +3854,9 @@ impl openidea_plugin::Plugin for Laravel {
                         self.hub_tables = None;
                         self.facts_cache.clear();
                         self.live.remove(path);
+                        if is_ide_helper_models(path) {
+                            self.ide_helper.remove(&root);
+                        }
                         self.reindex_usages(&project, &root, path);
                         self.forget_commands(&root, path);
                         self.cache.invalidate(&root, path);
@@ -3684,6 +3880,12 @@ impl openidea_plugin::Plugin for Laravel {
                         && let Ok(text) = project.read_file(path)
                     {
                         self.remember_original(&root, path, &text, true);
+                        let rel_path = project::rel(&root, path).replace('\\', "/");
+                        let store = self.store(&root);
+                        store.ensure_roots(&project, &root);
+                        if store.tracks(&rel_path) {
+                            store.set_config_usages(&rel_path, &text);
+                        }
                     }
                     paths.insert(path.clone());
                 }
@@ -7436,6 +7638,853 @@ return [
     }
 
     #[test]
+    fn module_config_keys_jump_both_ways_and_emit_find_usages_edges() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^11.0"}}"#,
+        );
+        host.add_file(
+            "modules_statuses.json",
+            r#"{"WorkOrder":true,"Billing":true}"#,
+        );
+        let wo_config = "<?php\nreturn [\n    'timeout' => 30,\n];\n";
+        let wo_express = "<?php\nreturn [\n    'url' => 'https://express.example.test',\n];\n";
+        let billing_invoice = "<?php\nreturn [\n    'prefix' => 'INV',\n];\n";
+        host.add_file("Modules/WorkOrder/Config/config.php", wo_config);
+        host.add_file("Modules/WorkOrder/Config/express.php", wo_express);
+        host.add_file(
+            "Modules/WorkOrder/Providers/WorkOrderServiceProvider.php",
+            "<?php\nclass WorkOrderServiceProvider {\n    public function register() {\n        $this->mergeConfigFrom(module_path($this->moduleName, 'Config/express.php'), 'yc_express');\n    }\n}\n",
+        );
+        host.add_file("Modules/Billing/config/invoice.php", billing_invoice);
+        let wo_service = "<?php\nclass WorkOrderService {\n    public function run() {\n        return config('workorder.timeout') . config('yc_express.url');\n    }\n}\n";
+        host.add_file(
+            "Modules/WorkOrder/Services/WorkOrderService.php",
+            wo_service,
+        );
+        let app_service = "<?php\nclass InvoiceService {\n    public function prefix() {\n        return config('billing.invoice.prefix');\n    }\n}\n";
+        host.add_file("app/Services/InvoiceService.php", app_service);
+
+        let mut plugin = Laravel::default();
+        let pairs = |locs: Vec<Location>| -> Vec<(String, u32)> {
+            let mut out: Vec<_> = locs
+                .into_iter()
+                .map(|l| {
+                    (
+                        l.path.trim_start_matches("/project/").to_owned(),
+                        l.range.start.line,
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+
+        let wo_doc = doc(
+            "Modules/WorkOrder/Services/WorkOrderService.php",
+            wo_service,
+        );
+        assert_eq!(
+            pairs(plugin.definition(&wo_doc, at(wo_service, "workorder.timeout", 3))),
+            [("Modules/WorkOrder/Config/config.php".to_owned(), 2)]
+        );
+        assert_eq!(
+            pairs(plugin.definition(&wo_doc, at(wo_service, "yc_express.url", 3))),
+            [("Modules/WorkOrder/Config/express.php".to_owned(), 2)]
+        );
+        let inv_doc = doc("app/Services/InvoiceService.php", app_service);
+        assert_eq!(
+            pairs(plugin.definition(&inv_doc, at(app_service, "billing.invoice.prefix", 3))),
+            [("Modules/Billing/config/invoice.php".to_owned(), 2)]
+        );
+
+        let mut cold = Laravel::default();
+        let wo_cfg_doc = doc("Modules/WorkOrder/Config/config.php", wo_config);
+        assert_eq!(
+            pairs(cold.definition(&wo_cfg_doc, at(wo_config, "timeout", 2))),
+            [(
+                "Modules/WorkOrder/Services/WorkOrderService.php".to_owned(),
+                3
+            )]
+        );
+        let wo_exp_doc = doc("Modules/WorkOrder/Config/express.php", wo_express);
+        assert_eq!(
+            pairs(cold.definition(&wo_exp_doc, at(wo_express, "url", 1))),
+            [(
+                "Modules/WorkOrder/Services/WorkOrderService.php".to_owned(),
+                3
+            )]
+        );
+        let bill_doc = doc("Modules/Billing/config/invoice.php", billing_invoice);
+        assert_eq!(
+            pairs(cold.definition(&bill_doc, at(billing_invoice, "prefix", 2))),
+            [("app/Services/InvoiceService.php".to_owned(), 3)]
+        );
+
+        let cfg_edges = plugin.key_edges("/project/Modules/WorkOrder/Config/config.php", wo_config);
+        assert!(
+            cfg_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == "laravel-config#workorder.timeout"),
+            "{:?}",
+            cfg_edges.definitions
+        );
+        let exp_edges =
+            plugin.key_edges("/project/Modules/WorkOrder/Config/express.php", wo_express);
+        assert!(
+            exp_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == "laravel-config#yc_express.url"),
+            "{:?}",
+            exp_edges.definitions
+        );
+        let ref_edges = plugin.key_edges(
+            "/project/Modules/WorkOrder/Services/WorkOrderService.php",
+            wo_service,
+        );
+        assert!(
+            ref_edges
+                .references
+                .iter()
+                .any(|a| a.key == "laravel-config#workorder.timeout"),
+            "{:?}",
+            ref_edges.references
+        );
+        assert!(
+            ref_edges
+                .references
+                .iter()
+                .any(|a| a.key == "laravel-config#yc_express.url"),
+            "{:?}",
+            ref_edges.references
+        );
+    }
+
+    #[test]
+    fn disabled_module_file_open_does_not_record_stale_config_usages() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^11.0"}}"#,
+        );
+        host.add_file("modules_statuses.json", r#"{"Active":true,"Old":false}"#);
+        let app_cfg = "<?php\nreturn [\n    'name' => 'Shop',\n];\n";
+        host.add_file("config/app.php", app_cfg);
+        let old_svc = "<?php\nclass OldService {\n    public function name() {\n        return config('app.name');\n    }\n}\n";
+        host.add_file("Modules/Old/Services/OldService.php", old_svc);
+        let active_svc = "<?php\nclass ActiveService {\n    public function name() {\n        return config('app.name');\n    }\n}\n";
+        host.add_file("Modules/Active/Services/ActiveService.php", active_svc);
+
+        let mut plugin = Laravel::default();
+        plugin.handle_events(
+            &[
+                Event::FileOpened("/project/Modules/Old/Services/OldService.php".into()),
+                Event::FileOpened("/project/Modules/Active/Services/ActiveService.php".into()),
+            ],
+            &host.invocation(),
+        );
+        let cfg_doc = doc("config/app.php", app_cfg);
+        let paths = |locs: Vec<Location>| -> Vec<String> {
+            locs.into_iter()
+                .map(|l| l.path.trim_start_matches("/project/").to_owned())
+                .collect()
+        };
+        let found = paths(plugin.definition(&cfg_doc, at(app_cfg, "name", 1)));
+        assert!(
+            found.contains(&"Modules/Active/Services/ActiveService.php".to_owned()),
+            "{found:?}"
+        );
+        assert!(
+            !found.contains(&"Modules/Old/Services/OldService.php".to_owned()),
+            "{found:?}"
+        );
+
+        let updated = "<?php\nclass ActiveService {\n    public function name() {\n        return 'static';\n    }\n}\n";
+        host.add_file("Modules/Active/Services/ActiveService.php", updated);
+        plugin.handle_events(
+            &[Event::FileSaved(
+                "/project/Modules/Active/Services/ActiveService.php".into(),
+            )],
+            &host.invocation(),
+        );
+        let after = paths(plugin.definition(&cfg_doc, at(app_cfg, "name", 1)));
+        assert!(
+            !after.contains(&"Modules/Active/Services/ActiveService.php".to_owned()),
+            "{after:?}"
+        );
+        assert!(
+            !after.contains(&"Modules/Old/Services/OldService.php".to_owned()),
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn container_method_calls_index_definitions_and_references_with_inheritance() {
+        use openidea_plugin::indexing::{Document as IndexDoc, DocumentIndexer};
+
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^10.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        let svc_src = "<?php\nnamespace App\\Services;\nclass OrderService\n{\n    public function fulfill(string $sn): void {}\n}\n";
+        let ctrl_src = "<?php\nnamespace App\\Http\\Controllers;\nuse App\\Services\\OrderService;\nuse Modules\\Billing\\Services\\InvoiceService;\nclass OrderController\n{\n    public function store()\n    {\n        app(OrderService::class)->fulfill('A1');\n        $svc = app(OrderService::class);\n        $svc->Fulfill('A2');\n        app(InvoiceService::class)->charge();\n        app(InvoiceService::class)->writeAudit();\n    }\n}\n";
+        let base_src = "<?php\nnamespace Modules\\Billing\\Services;\nuse Modules\\Billing\\Traits\\Auditable;\nabstract class BaseBilling\n{\n    use Auditable;\n    public function charge(): void {}\n}\n";
+        let trait_src = "<?php\nnamespace Modules\\Billing\\Traits;\ntrait Auditable\n{\n    public function writeAudit(): void {}\n}\n";
+        let inv_src = "<?php\nnamespace Modules\\Billing\\Services;\nclass InvoiceService extends BaseBilling {}\n";
+
+        host.add_file("app/Services/OrderService.php", svc_src);
+        host.add_file("app/Http/Controllers/OrderController.php", ctrl_src);
+        host.add_file("Modules/Billing/Services/BaseBilling.php", base_src);
+        host.add_file("Modules/Billing/Traits/Auditable.php", trait_src);
+        host.add_file("Modules/Billing/Services/InvoiceService.php", inv_src);
+
+        let mut plugin = Laravel::default();
+        let index = |plugin: &mut Laravel, rel: &str, text: &str| {
+            DocumentIndexer::index(
+                plugin,
+                &IndexDoc {
+                    path: format!("/project/{rel}"),
+                    text: text.into(),
+                    symbols: Vec::new(),
+                },
+            )
+        };
+
+        let svc_edges = index(&mut plugin, "app/Services/OrderService.php", svc_src);
+        let base_edges = index(
+            &mut plugin,
+            "Modules/Billing/Services/BaseBilling.php",
+            base_src,
+        );
+        let trait_edges = index(
+            &mut plugin,
+            "Modules/Billing/Traits/Auditable.php",
+            trait_src,
+        );
+        let ctrl_edges = index(
+            &mut plugin,
+            "app/Http/Controllers/OrderController.php",
+            ctrl_src,
+        );
+
+        let fulfill_key = "laravel-container-method#App\\Services\\OrderService::fulfill";
+        let charge_inv_key =
+            "laravel-container-method#Modules\\Billing\\Services\\InvoiceService::charge";
+        let charge_base_key =
+            "laravel-container-method#Modules\\Billing\\Services\\BaseBilling::charge";
+        let audit_trait_key =
+            "laravel-container-method#Modules\\Billing\\Traits\\Auditable::writeaudit";
+
+        assert!(svc_edges.definitions.iter().any(|a| a.key == fulfill_key));
+        assert!(
+            base_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == charge_base_key)
+        );
+        assert!(
+            trait_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == audit_trait_key)
+        );
+
+        let fulfill_refs: Vec<u32> = ctrl_edges
+            .references
+            .iter()
+            .filter(|a| a.key == fulfill_key)
+            .map(|a| a.range.start.line)
+            .collect();
+        assert_eq!(fulfill_refs, [8, 10]);
+
+        assert!(
+            ctrl_edges
+                .references
+                .iter()
+                .any(|a| a.key == charge_inv_key)
+        );
+        assert!(
+            ctrl_edges
+                .references
+                .iter()
+                .any(|a| a.key == charge_base_key)
+        );
+        assert!(
+            ctrl_edges
+                .references
+                .iter()
+                .any(|a| a.key == audit_trait_key)
+        );
+    }
+
+    #[test]
+    fn completion_suggests_container_resolved_methods_and_properties() {
+        use openidea_plugin::providers::CompletionKind;
+
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^10.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Services/OrderService.php",
+            "<?php\nnamespace App\\Services;\nclass OrderService\n{\n    public string $channel = 'web';\n    public function fulfill(string $sn): void {}\n    public function cancel(int $id): bool { return true; }\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Services/BaseBilling.php",
+            "<?php\nnamespace Modules\\Billing\\Services;\nuse Modules\\Billing\\Traits\\Auditable;\nabstract class BaseBilling\n{\n    use Auditable;\n    public function charge(int $amount): void {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Traits/Auditable.php",
+            "<?php\nnamespace Modules\\Billing\\Traits;\ntrait Auditable\n{\n    public function writeAudit(): void {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Services/InvoiceService.php",
+            "<?php\nnamespace Modules\\Billing\\Services;\nclass InvoiceService extends BaseBilling {}\n",
+        );
+
+        let mut plugin = Laravel::default();
+
+        let direct = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)->";
+        let items = plugin.completion(
+            &doc("app/Http/Controllers/OrderController.php", direct),
+            position(direct, direct.len()),
+            Some(">"),
+        );
+        let fulfill = items
+            .iter()
+            .find(|i| i.label == "fulfill")
+            .expect("fulfill method");
+        assert_eq!(fulfill.kind, Some(CompletionKind::Method));
+        assert_eq!(fulfill.insert_text, "fulfill($0)");
+        assert_eq!(fulfill.detail.as_deref(), Some("(string $sn): void"));
+        assert!(items.iter().any(|i| i.label == "channel"));
+        assert!(items.iter().any(|i| i.label == "cancel"));
+
+        let filtered = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)->ful";
+        let at_pos = position(filtered, filtered.len());
+        let items = plugin.completion(
+            &doc("app/Http/Controllers/OrderController.php", filtered),
+            at_pos,
+            None,
+        );
+        assert_eq!(labels(&items), ["fulfill"]);
+        assert_eq!(
+            items[0].replace,
+            Some(Range::new(position(filtered, filtered.len() - 3), at_pos))
+        );
+
+        let var_src = "<?php\nuse Modules\\Billing\\Services\\InvoiceService;\n$svc = app(InvoiceService::class);\n$svc->";
+        let items = plugin.completion(
+            &doc("app/Http/Controllers/OrderController.php", var_src),
+            position(var_src, var_src.len()),
+            Some(">"),
+        );
+        let names = labels(&items);
+        assert!(names.contains(&"charge"));
+        assert!(names.contains(&"writeAudit"));
+    }
+
+    #[test]
+    fn resolves_form_request_fields_in_app_and_v11_modules() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file("modules_statuses.json", r#"{"Billing": true}"#);
+        host.add_file(
+            "Modules/Billing/composer.json",
+            r#"{"autoload":{"psr-4":{"Modules\\Billing\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Http/Requests/StoreWorkOrderRequest.php",
+            "<?php\nnamespace App\\Http\\Requests;\nuse Illuminate\\Foundation\\Http\\FormRequest;\nclass StoreWorkOrderRequest extends FormRequest\n{\n    public function rules(): array\n    {\n        return [\n            'order_id' => ['required', 'integer'],\n            'items.*.sku' => 'required|string',\n            'remark' => 'nullable|string',\n        ];\n    }\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/app/Http/Requests/StoreChargeRequest.php",
+            "<?php\nnamespace Modules\\Billing\\Http\\Requests;\nuse Illuminate\\Foundation\\Http\\FormRequest;\nclass StoreChargeRequest extends FormRequest\n{\n    public function rules(): array\n    {\n        return [\n            'amount' => 'required|numeric',\n        ];\n    }\n}\n",
+        );
+        host.add_file(
+            "app/Support/PlainRules.php",
+            "<?php\nnamespace App\\Support;\nclass PlainRules\n{\n    public function rules(): array\n    {\n        return ['secret' => 'string'];\n    }\n}\n",
+        );
+        let src = "<?php\nnamespace App\\Http\\Controllers;\nuse App\\Http\\Requests\\StoreWorkOrderRequest;\nuse App\\Support\\PlainRules;\nuse Modules\\Billing\\Http\\Requests\\StoreChargeRequest;\nclass OrderController\n{\n    public function store(StoreWorkOrderRequest $request, StoreChargeRequest $charge, PlainRules $plain)\n    {\n        $id = $request->order_id;\n        $request->\n        $amount = $charge->amount;\n        $charge->\n        $x = $plain->secret;\n        $plain->\n    }\n}\n";
+        let d = doc("app/Http/Controllers/OrderController.php", src);
+        let mut plugin = Laravel::default();
+
+        let req_def = plugin.definition(&d, at(src, "->order_id", 4));
+        assert_eq!(req_def.len(), 1, "{req_def:?}");
+        assert_eq!(
+            req_def[0].path,
+            "/project/app/Http/Requests/StoreWorkOrderRequest.php"
+        );
+        assert_eq!(req_def[0].range.start.line, 8);
+
+        let req_items = plugin.completion(&d, at(src, "$request->\n", 10), Some(">"));
+        let req_names = labels(&req_items);
+        assert!(req_names.contains(&"order_id"), "{req_names:?}");
+        assert!(req_names.contains(&"items"), "{req_names:?}");
+        assert!(req_names.contains(&"remark"), "{req_names:?}");
+
+        let charge_def = plugin.definition(&d, at(src, "->amount", 4));
+        assert_eq!(charge_def.len(), 1, "{charge_def:?}");
+        assert_eq!(
+            charge_def[0].path,
+            "/project/Modules/Billing/app/Http/Requests/StoreChargeRequest.php"
+        );
+        assert_eq!(charge_def[0].range.start.line, 8);
+
+        let charge_items = plugin.completion(&d, at(src, "$charge->\n", 9), Some(">"));
+        let charge_names = labels(&charge_items);
+        assert!(charge_names.contains(&"amount"), "{charge_names:?}");
+
+        assert!(plugin.definition(&d, at(src, "->secret", 4)).is_empty());
+        assert!(
+            plugin
+                .completion(&d, at(src, "$plain->\n", 8), Some(">"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn form_request_fields_are_only_the_keys_of_the_returned_rules() {
+        let fields = |body: &str| {
+            let host = setup();
+            host.add_file(
+                "composer.json",
+                r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+            );
+            host.add_file(
+                "app/Http/Requests/BaseRequest.php",
+                "<?php\nnamespace App\\Http\\Requests;\nuse Illuminate\\Foundation\\Http\\FormRequest;\nabstract class BaseRequest extends FormRequest {\n    public function rules(): array { return ['tenant' => 'required']; }\n}\n",
+            );
+            host.add_file(
+                "app/Http/Requests/StoreRequest.php",
+                &format!("<?php\nnamespace App\\Http\\Requests;\nclass StoreRequest extends BaseRequest {{\n{body}\n}}\n"),
+            );
+            let src = "<?php\nuse App\\Http\\Requests\\StoreRequest;\nfunction f(StoreRequest $request) {\n    $request->\n}\n";
+            let found = Laravel::default().completion(
+                &doc("app/X.php", src),
+                at(src, "$request->\n", 10),
+                Some(">"),
+            );
+            let mut names: Vec<String> = found
+                .iter()
+                .filter(|i| i.detail.as_deref() == Some("validated · FormRequest"))
+                .map(|i| i.label.clone())
+                .collect();
+            names.sort();
+            names.join(" ")
+        };
+        let rules = |body: &str| fields(&format!("public function rules(): array {{ {body} }}"));
+        assert_eq!(
+            rules(
+                "$types = ['draft' => 1, 'sent' => 2]; return ['type' => ['required', Rule::in(array_keys($types))], 'owner' => [Rule::exists('users')->where(fn ($q) => $q->where(['tenant_id' => 1]))], 'mode' => Rule::requiredIf(fn () => match ($this->x) { 'inner' => true, default => false }), 'nested' => ['deep' => 'x'], 'check' => function ($a) { return ['closure' => 1]; }];"
+            ),
+            "check mode nested owner type"
+        );
+        assert_eq!(
+            rules("return array_merge(parent::rules(), ['a' => 'x']);"),
+            "a tenant"
+        );
+        assert_eq!(
+            rules("return [...parent::rules(), ...['b' => 'x'], 'a.*.c' => 'x'];"),
+            "a b tenant"
+        );
+        assert_eq!(rules("return ['a' => 'x'] + parent::rules();"), "a tenant");
+        assert_eq!(rules("return ['a' => 'x'];"), "a");
+        assert_eq!(
+            rules(
+                "$rules = ['a' => 'x']; if ($this->b) { $rules['b'] = 'x'; $rules += ['c' => 'x']; } $rules = array_merge($rules, ['d' => 'x']); return $rules;"
+            ),
+            "a b c d"
+        );
+        assert_eq!(
+            rules("return $this->isMethod('post') ? ['a' => 'x'] : array('b' => 'x');"),
+            "a b"
+        );
+        assert_eq!(
+            rules("if ($this->x) { return ['a' => 'x']; } return ['b' => 'x'];"),
+            "a b"
+        );
+        assert_eq!(rules("return $this->map(['helper' => 1]);"), "");
+        assert_eq!(fields(""), "tenant");
+    }
+
+    #[test]
+    fn unknown_column_inspection_skips_fillable_without_migrations() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/Customer.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\n/** @property string $phone */\nclass Customer extends Model {\n    protected $fillable = ['name', 'email'];\n    protected $casts = ['meta' => 'array'];\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Customer;\nCustomer::where('id', 1)->where('created_at', 'x')->where('tenant_id', 2)->get();\n";
+        let mut plugin = Laravel::default();
+        let found = plugin.findings(
+            &host.invocation().project().unwrap(),
+            "/project",
+            "/project/app/X.php",
+            src,
+        );
+        let col_findings: Vec<_> = found
+            .iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert!(col_findings.is_empty(), "{col_findings:?}");
+    }
+
+    #[test]
+    fn unknown_column_inspection_prefers_migrations_over_fillable_and_ide_helper() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "database/migrations/2024_01_01_create_invoices_table.php",
+            "<?php\nSchema::create('invoices', function (Blueprint $table) {\n    $table->id();\n    $table->integer('total');\n});\n",
+        );
+        host.add_file(
+            "app/Models/Invoice.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {\n    protected $fillable = ['totl'];\n}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property int $total\n     * @property int $totl\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Invoice;\nInvoice::where('totl', 1)->get();\n";
+        let mut plugin = Laravel::default();
+        let found = plugin.findings(
+            &host.invocation().project().unwrap(),
+            "/project",
+            "/project/app/X.php",
+            src,
+        );
+        let col_findings: Vec<_> = found
+            .iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert_eq!(col_findings.len(), 1, "{col_findings:?}");
+        assert!(col_findings[0].message.contains("totl"), "{col_findings:?}");
+        assert!(
+            col_findings[0].message.contains("total"),
+            "{col_findings:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_column_inspection_uses_ide_helper_models_without_migrations() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/Invoice.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $invoice_number\n     * @property int $total_cents\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Invoice;\nInvoice::query()->where('invoice_number', 'A-1')->where('invoce_number', 'bad')->get();\n";
+        let mut plugin = Laravel::default();
+        let found = plugin.findings(
+            &host.invocation().project().unwrap(),
+            "/project",
+            "/project/app/X.php",
+            src,
+        );
+        let col_findings: Vec<_> = found
+            .iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert_eq!(col_findings.len(), 1, "{col_findings:?}");
+        assert!(
+            col_findings[0].message.contains("invoce_number"),
+            "{col_findings:?}"
+        );
+        assert!(
+            col_findings[0].message.contains("invoice_number"),
+            "{col_findings:?}"
+        );
+    }
+
+    #[test]
+    fn column_definition_prefers_migration_and_falls_back_to_ide_helper_models() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "database/migrations/2024_01_01_create_invoices_table.php",
+            "<?php\nSchema::create('invoices', function (Blueprint $table) {\n    $table->id();\n    $table->integer('total');\n});\n",
+        );
+        host.add_file(
+            "app/Models/Invoice.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property int $total\n     * @property string $legacy_col\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Invoice;\nfunction f(Invoice $invoice) {\n    $a = $invoice->total;\n    $b = $invoice->legacy_col;\n    $c = Invoice::where('total', 1)->where('legacy_col', 'x')->get();\n    $invoice->\n}\n";
+        let d = doc("app/X.php", src);
+        let mut plugin = Laravel::default();
+
+        let total_def = plugin.definition(&d, at(src, "->total", 3));
+        assert_eq!(total_def.len(), 1, "{total_def:?}");
+        assert_eq!(
+            total_def[0].path,
+            "/project/database/migrations/2024_01_01_create_invoices_table.php"
+        );
+
+        let legacy_def = plugin.definition(&d, at(src, "->legacy_col", 3));
+        assert_eq!(legacy_def.len(), 1, "{legacy_def:?}");
+        assert_eq!(legacy_def[0].path, "/project/_ide_helper_models.php");
+        assert_eq!(legacy_def[0].range.start.line, 5);
+
+        let total_str_def = plugin.definition(&d, at(src, "'total'", 2));
+        assert_eq!(total_str_def.len(), 1, "{total_str_def:?}");
+        assert_eq!(
+            total_str_def[0].path,
+            "/project/database/migrations/2024_01_01_create_invoices_table.php"
+        );
+
+        let legacy_str_def = plugin.definition(&d, at(src, "'legacy_col'", 2));
+        assert_eq!(legacy_str_def.len(), 1, "{legacy_str_def:?}");
+        assert_eq!(legacy_str_def[0].path, "/project/_ide_helper_models.php");
+
+        let members = plugin.completion(&d, at(src, "$invoice->\n", 10), Some(">"));
+        let total_item = members.iter().find(|i| i.label == "total").unwrap();
+        assert_eq!(total_item.detail.as_deref(), Some("integer"));
+        let legacy_item = members.iter().find(|i| i.label == "legacy_col").unwrap();
+        assert_eq!(
+            legacy_item.detail.as_deref(),
+            Some("string · _ide_helper_models")
+        );
+    }
+
+    #[test]
+    fn saving_ide_helper_models_refreshes_cached_facts() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/Invoice.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $old_col\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Invoice;\nInvoice::where('new_col', 'ok')->get();\n";
+        let mut plugin = Laravel::default();
+        let project = host.invocation().project().unwrap();
+        let before: Vec<_> = plugin
+            .findings(&project, "/project", "/project/app/X.php", src)
+            .into_iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert_eq!(before.len(), 1, "{before:?}");
+
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $new_col\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        plugin.handle_events(
+            &[Event::FileSaved("/project/_ide_helper_models.php".into())],
+            &host.invocation(),
+        );
+        let after: Vec<_> = plugin
+            .findings(&project, "/project", "/project/app/X.php", src)
+            .into_iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert!(after.is_empty(), "{after:?}");
+    }
+
+    #[test]
+    fn ide_helper_read_properties_are_members_but_not_columns() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/Member.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nuse Illuminate\\Notifications\\Notifiable;\nclass Member extends Model {\n    use Notifiable;\n    public function posts() { return $this->hasMany(Post::class); }\n    public function getFullNameAttribute(): string { return ''; }\n}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $email\n     * @property-read string $full_name\n     * @property-read \\Illuminate\\Notifications\\DatabaseNotificationCollection<int, \\Illuminate\\Notifications\\DatabaseNotification> $notifications\n     * @property-read int|null $notifications_count\n     * @property-read \\Illuminate\\Database\\Eloquent\\Collection<int, \\App\\Models\\Post> $posts\n     * @property-read int|null $posts_count\n     * @property-write string $secret\n     * @method static \\Illuminate\\Database\\Eloquent\\Builder<static>|Member query()\n     */\n    class Member extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Member;\nfunction f(Member $member) {\n    Member::where('', 1);\n    $member->\n}\n";
+        let d = doc("app/X.php", src);
+        let mut plugin = Laravel::default();
+        let columns = plugin.completion(&d, at(src, "where('", 7), Some("'"));
+        assert_eq!(labels(&columns), ["id", "email"]);
+        let members = plugin.completion(&d, at(src, "$member->\n", 9), Some(">"));
+        for name in ["id", "email", "full_name", "notifications", "posts_count"] {
+            assert!(
+                labels(&members).contains(&name),
+                "{name}: {:?}",
+                labels(&members)
+            );
+        }
+        let src = "<?php\nuse App\\Models\\Member;\nMember::where('posts_count', 1)->where('notifications', 2)->where('full_name', 3)->where('email', 4)->get();\n";
+        let mut found: Vec<String> = plugin
+            .findings(
+                &host.invocation().project().unwrap(),
+                "/project",
+                "/project/app/X.php",
+                src,
+            )
+            .into_iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .map(|f| f.message)
+            .collect();
+        found.sort();
+        assert_eq!(found.len(), 3, "{found:?}");
+    }
+
+    #[test]
+    fn db_table_columns_complete_and_jump_with_joins_and_aliases() {
+        let host = setup();
+        host.add_file(
+            "database/migrations/2024_01_01_create_work_orders_table.php",
+            "<?php\nSchema::create('work_orders', function (Blueprint $table) {\n    $table->id();\n    $table->integer('status');\n});\n",
+        );
+        host.add_file(
+            "database/migrations/2024_01_02_create_work_order_details_table.php",
+            "<?php\nSchema::create('work_order_details', function (Blueprint $table) {\n    $table->id();\n    $table->foreignId('work_order_id');\n    $table->text('content');\n});\n",
+        );
+        let src = r#"<?php
+use Illuminate\Support\Facades\DB;
+
+function query() {
+    DB::table('work_order_details')->select(['content'])->where('content', 'x')->get();
+    DB::table('work_orders as wo')
+        ->leftJoin('work_order_details as d', 'd.work_order_id', '=', 'wo.id')
+        ->select(['wo.status', 'd.content'])
+        ->get();
+    $q = DB::table('work_order_details');
+    $q->where('content', 'y')->get();
+}
+"#;
+        let d = doc("app/Http/Controllers/DbController.php", src);
+        let mut plugin = Laravel::default();
+
+        let direct = plugin.definition(&d, at(src, "select(['content'])", 10));
+        assert_eq!(
+            direct[0].path,
+            "/project/database/migrations/2024_01_02_create_work_order_details_table.php"
+        );
+        assert_eq!(direct[0].range.start.line, 4);
+
+        let wo_status = plugin.definition(&d, at(src, "wo.status", 4));
+        assert_eq!(
+            wo_status[0].path,
+            "/project/database/migrations/2024_01_01_create_work_orders_table.php"
+        );
+        assert_eq!(wo_status[0].range.start.line, 3);
+
+        let d_content = plugin.definition(&d, at(src, "d.content", 3));
+        assert_eq!(
+            d_content[0].path,
+            "/project/database/migrations/2024_01_02_create_work_order_details_table.php"
+        );
+        assert_eq!(d_content[0].range.start.line, 4);
+
+        let split = plugin.definition(&d, at(src, "where('content', 'y')", 8));
+        assert_eq!(
+            split[0].path,
+            "/project/database/migrations/2024_01_02_create_work_order_details_table.php"
+        );
+        assert_eq!(split[0].range.start.line, 4);
+
+        let items = plugin.completion(&d, at(src, "select(['content'])", 10), None);
+        assert!(labels(&items).contains(&"content"), "{:?}", labels(&items));
+        let joined_items = plugin.completion(&d, at(src, "wo.status", 4), None);
+        assert!(
+            labels(&joined_items).contains(&"status"),
+            "{:?}",
+            labels(&joined_items)
+        );
+    }
+
+    #[test]
+    fn db_table_columns_follow_the_chain_of_the_call() {
+        let host = setup();
+        for table in ["orders", "customers"] {
+            host.add_file(
+                &format!("database/migrations/2024_01_01_create_{table}_table.php"),
+                &format!("<?php\nSchema::create('{table}', function (Blueprint $table) {{\n    $table->integer('status');\n}});\n"),
+            );
+        }
+        let mut plugin = Laravel::default();
+        let mut target = |body: &str| {
+            let src =
+                format!("<?php\nclass X {{\n    function f() {{\n        {body}\n    }}\n}}\n");
+            let cursor = src.find('~').unwrap();
+            let src = src.replace('~', "");
+            let found = plugin.definition(&doc("app/X.php", &src), position(&src, cursor));
+            found.first().map_or("none", |l| {
+                if l.path.contains("customers") {
+                    "customers"
+                } else {
+                    "orders"
+                }
+            })
+        };
+        for body in [
+            "return view('d', ['a' => DB::table('orders')->count(), 'b' => DB::table('customers')->where('sta~tus', 1)->get()]);",
+            "foo(DB::table('orders')->count(), DB::table('customers')->where('sta~tus', 1)->get());",
+            "if (DB::table('orders')->exists()) { return 1; }\n DB::table('customers')->where('sta~tus', 1)->get();",
+            "foreach (DB::table('orders')->get() as $o) { echo 1; }\n DB::table('customers')->where('sta~tus', 1)->get();",
+            "$q = DB::table('customers'); return $q->where('sta~tus', 1)->get();",
+            "$q = DB::table('customers'); if ($a) { $q = $q->where('id', 1); } return $q->where('sta~tus', 1);",
+            "$q = DB::table('orders'); $q = DB::table('customers'); $q->where('sta~tus', 1);",
+            "$q = DB::table('customers'); $c = clone $q; $c->where('sta~tus', 1);",
+            "$q = DB::table('customers'); $x = (clone $q)->where('sta~tus', 1);",
+            "$q = DB::table('customers'); return (clone $q)->where('sta~tus', 1);",
+            "$q = DB::table('customers'); $f = function () use ($q) { $q->where('sta~tus', 1); };",
+            "$q = DB::table('customers'); $f = function ($q) { $q = DB::table('orders'); }; $q->where('sta~tus', 1);",
+            "$q = DB::table('customers')->whereIn('id', DB::table('orders')->select('id')); $q->where('sta~tus', 1);",
+            "DB::connection('x')->table('customers')->where('sta~tus', 1);",
+            "$db->table('customers')->where('sta~tus', 1);",
+            "DB::table('orders as o')->select('c.sta~tus')->join('customers as c', 'c.id', '=', 'o.id')->get();",
+            "DB::table('orders as o')->join('customers as c', function ($j) { $j->on('c.id', '=', 'o.id'); })->where('c.sta~tus', 1);",
+            "DB::table('orders')->join('customers', 'a', '=', 'b')->where('customers.sta~tus', 1);",
+        ] {
+            assert_eq!(target(body), "customers", "{body}");
+        }
+        for body in [
+            "$q->whereIn('id', DB::table('orders')->select('id'))->where('sta~tus', 1);",
+            "$q = DB::table('orders'); $q = other(); $q->where('sta~tus', 1);",
+            "$q = DB::table('orders'); $x->map(fn ($q) => $q->where('sta~tus', 1));",
+            "$q = DB::table('orders'); $x->each(function ($q) { $q->where('sta~tus', 1); });",
+            "$q = DB::table('orders'); foreach ($x as $q) { $q->where('sta~tus', 1); }",
+            "DB::table('orders')->where('id', 1)->whereExists(fn ($s) => $s->from('customers as c')->where('c.sta~tus', 1));",
+            "DB::table($name)->where('sta~tus', DB::table('orders'));",
+        ] {
+            assert_eq!(target(body), "none", "{body}");
+        }
+    }
+
+    #[test]
     fn cross_method_typed_return_preserves_migration_columns_and_relations() {
         let host = setup();
         host.add_file(
@@ -7579,5 +8628,96 @@ return [
         let detail_items = labels(&detail_comp);
         assert!(detail_items.contains(&"content"), "{detail_items:?}");
         assert!(detail_items.contains(&"full_title"), "{detail_items:?}");
+    }
+
+    #[test]
+    fn classes_named_like_a_model_and_written_types_keep_their_own_type() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        for (table, column) in [("members", "member_only"), ("articles", "article_only")] {
+            host.add_file(
+                &format!("database/migrations/2024_01_01_create_{table}_table.php"),
+                &format!("<?php\nSchema::create('{table}', function (Blueprint $table) {{\n    $table->string('{column}');\n}});\n"),
+            );
+        }
+        host.add_file(
+            "app/Models/Member.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Member extends Model {\n    public function articles() { return $this->hasMany(Article::class); }\n}\n",
+        );
+        host.add_file(
+            "app/Models/Article.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Article extends Model {}\n",
+        );
+        let resource = "<?php\nnamespace App\\Http\\Resources;\nuse Illuminate\\Http\\Resources\\Json\\JsonResource;\nclass Member extends JsonResource {\n    public function toArray($r) { BODY }\n}\n";
+        host.add_file("app/Http/Resources/Member.php", resource);
+        host.add_file(
+            "app/Services/Member.php",
+            "<?php\nnamespace App\\Services;\nclass Member {}\n",
+        );
+        let mut plugin = Laravel::default();
+        let mut names = |path: &str, frame: &str, body: &str| {
+            let src = frame.replace("BODY", body);
+            let cursor = src.find('~').unwrap();
+            let src = src.replace('~', "");
+            let found = plugin.completion(&doc(path, &src), position(&src, cursor), Some(">"));
+            labels(&found)
+                .into_iter()
+                .filter(|l| l.ends_with("_only"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for body in ["$this->~", "$u = $this; $u->~"] {
+            assert_eq!(
+                names("app/Http/Resources/Member.php", resource, body),
+                "",
+                "{body}"
+            );
+        }
+        let service = "<?php\nuse App\\Services\\Member;\nfunction f(Member $m) { BODY }\n";
+        assert_eq!(names("app/X.php", service, "$m->~"), "");
+        let frame = "<?php\nuse App\\Models\\Member;\nuse App\\Models\\Article;\nfunction f() { BODY }\nfunction g(Member $z) {}\n";
+        for (body, expected) in [
+            (
+                "Member::get()->flatMap(fn ($u) => $u->articles)->each(function (Article $p) { $p->~ });",
+                "article_only",
+            ),
+            (
+                "Member::get()->each(function ($p) { /** @var Article $p */ $p->~ });",
+                "article_only",
+            ),
+            (
+                "Member::get()->each(function ($p) { $p->~ });",
+                "member_only",
+            ),
+            ("Member::get()->each(fn ($p) => $p->~);", "member_only"),
+            (
+                "$p = Article::first(); Member::get()->each(fn ($p) => $p->~);",
+                "member_only",
+            ),
+            (
+                "$p = Article::first(); Member::get()->each(function ($x) { $p->~ });",
+                "",
+            ),
+            (
+                "foreach (Member::where('a', 1)->get() as $p) { $p->~ }",
+                "member_only",
+            ),
+            (
+                "$q = Member::query(); $p = $q->first(); $p->~",
+                "member_only",
+            ),
+            ("$p = $flag ? Member::first() : null; $p->~", "member_only"),
+        ] {
+            assert_eq!(names("app/X.php", frame, body), expected, "{body}");
+        }
+        let src = "<?php\nuse App\\Models\\Member;\nMember::where(function ($q) { $q->where('member_only', 1); });\n$b = fn (Builder $q) => 1;\nMember::query()->where(function (Builder $q) { $q->where('member_only', 2); });\n";
+        for needle in ["'member_only', 1", "'member_only', 2"] {
+            let found = plugin.definition(&doc("app/X.php", src), at(src, needle, 3));
+            assert_eq!(found.len(), 1, "{needle}: {found:?}");
+        }
     }
 }
