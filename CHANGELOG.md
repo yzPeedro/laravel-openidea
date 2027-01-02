@@ -2,14 +2,15 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.20.0
 
-- Form Request fields: completion and Ctrl+click after `$request->` on a typed `FormRequest` parameter now suggest the top-level keys of the array its `rules()` method returns, `parent::rules()` included, and jump to the rule definition, including requests inside enabled `nwidart/laravel-modules` modules.
-- `_ide_helper_models.php` fallback: when a migration does not define a column, completion and Ctrl+click fall back to `@property` entries from `_ide_helper_models.php` (parsed once and cached, invalidated on save and change). The unknown column inspection uses `_ide_helper_models.php` only for models whose table has no migration columns, keeping migrations as the source of truth whenever they exist.
-- `DB::table()` chains: column completion and Ctrl+click Go to Definition now resolve migration columns for `DB::table('table')`, `join` / `leftJoin` / `rightJoin` / `crossJoin` table aliases (`wo.status`, `d.content`), and local variables assigned from `DB::table(...)`.
-- Eloquent inference: variables now follow `foreach` over a query, query variables, `match`, `tap`, ternaries and `??`, and the property and return types of project classes, so `$this->service->find(1)->` completes the model. `$model->` also offers accessors, `withCount()`-style attributes and columns declared only on the model. `function` closures see only their parameters and `use (…)` variables, models in `app/Model/` and `app/Entities/` are read, and a class that isn't a model is no longer taken for one because of its name.
+- Variables lead to their Eloquent model in more places: `foreach` over a query, query variables, `match`, `tap`, ternaries and `??`, and the property and return types of project classes, so `$this->service->find(1)->` completes the model. `$model->` also offers accessors, `withCount()` attributes and columns declared only on the model, and models in `app/Model/` and `app/Entities/` are read.
+- `function` closures see only their parameters and `use (…)` variables, and a class that isn't a model is no longer taken for one because of its name.
+- Columns complete and open their migration in `DB::table()` chains, including joined tables, aliases such as `wo.status` and variables assigned from `DB::table(…)`.
 - Columns also complete and open their migration in `insert()`, `upsert()`, `createMany()`, `createQuietly()` and `updateOrInsert()`, in every argument of `select()`, `addSelect()` and `groupBy()`, and in the column lists of `get()`, `first()`, `all()` and `find()`. Ctrl+click on the table in `'orders.total'` opens the migration that creates it.
-- Performance: the plugin no longer indexes anything while OpenIDEA starts it. The findings of a file, the module namespaces, the source of the models and the values of enums are kept between calls, tables and columns are built in one pass, and inlay hints look only at the visible lines.
+- `$request->` on a Form Request parameter completes the top-level fields of its `rules()` method, `parent::rules()` and requests inside modules included, and Ctrl+click opens the rule.
+- When no migration defines a column, completion and Ctrl+click use the `@property` lines of `_ide_helper_models.php`. Migrations stay the source whenever they have the table's columns.
+- Nothing is indexed while OpenIDEA starts the plugin, and large projects are indexed in shorter steps. What was read from models, enums and modules is kept until it changes, and inlay hints look only at the visible lines.
 
 ## 0.19.0
 
