@@ -890,11 +890,14 @@ fn column_segment(model: Option<String>, value: &str, at: usize) -> Option<Segme
             if &col_part[dot + 1..] == "*" {
                 return None;
             }
-            let table = (!col_part[..dot].is_empty())
-                .then(|| col_part[..dot].to_owned())
+            let table = col_part[..dot]
+                .rsplit('.')
+                .next()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
                 .or(default_table);
             return Some(Segment {
-                want: Want::Columns { model, table },
+                want: Want::Columns { model: None, table },
                 start: dot + 1,
                 end,
             });

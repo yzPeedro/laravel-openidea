@@ -70,7 +70,7 @@ The model of a call is taken from the start of its chain:
 | `Product::where('…')`, `Product::query()->where('…')`, `\App\Models\Product::with('…')` | `Product` (the class name, without its namespace) |
 | `$product->where('…')`, `$order->items()->where('…')` | the model of the variable, followed through the relation methods in the chain (see [Model members](Model-Members.md) for how variables are typed) |
 | `$query->where('…')` in a closure | the model the closure works on (see below) |
-| `DB::table('orders')`, `DB::table('orders as o')->leftJoin('items as i', …)`, or `$q = DB::table('orders')` | the table name (and any joined aliases) directly from the query chain |
+| `DB::table('orders')`, `DB::table('orders as o')->leftJoin('items as i', …)`, or `$q = DB::table('orders')` | the table at the start of that chain, with the aliases of its own `join` calls. A variable takes the table of its last assignment; subqueries and neighbouring queries are ignored |
 
 ### Closures
 
