@@ -27,7 +27,7 @@ pub use classes::{Class, parse_class};
 
 const SLOW_INDEX_MS: u128 = 2000;
 const HEAVY_INDEX: std::time::Duration = std::time::Duration::from_millis(150);
-pub use models::{is_model, plural, relation_of, table_for};
+pub use models::{is_model, plural, relation_of, relation_of_raw, table_for};
 pub use routes::parse_in as parse_routes_in;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -222,9 +222,19 @@ impl RefKind {
         Self::ALL
             .into_iter()
             .filter(|kind| match kind {
-                Self::Config => has(&["config/"]) || statuses || module(&["config/"]),
+                Self::Config => {
+                    has(&["config/"])
+                        || statuses
+                        || module(&["config/"])
+                        || (crate::modules::is_module_path(&p)
+                            && p.ends_with("ServiceProvider.php"))
+                }
                 k if k.config_prefix().is_some() => {
-                    has(&["config/"]) || statuses || module(&["config/"])
+                    has(&["config/"])
+                        || statuses
+                        || module(&["config/"])
+                        || (crate::modules::is_module_path(&p)
+                            && p.ends_with("ServiceProvider.php"))
                 }
                 Self::Route | Self::RouteAction => {
                     has(&[
@@ -257,12 +267,23 @@ impl RefKind {
                     has(&["app/"]) || statuses || module(&["providers/", "policies/"])
                 }
                 Self::Table | Self::Column => {
-                    has(&["database/migrations/", "app/Models/"])
+                    has(&[
+                        "database/migrations/",
+                        "app/Models/",
+                        "app/Model/",
+                        "app/Entities/",
+                    ]) || (p.starts_with("app/")
+                        && (p.contains("/Models/")
+                            || p.contains("/Model/")
+                            || p.contains("/Entities/")))
                         || statuses
                         || module(&["database/migrations/", "models/", "entities/"])
                 }
                 Self::Model | Self::Relation | Self::Scope | Self::Pivot => {
-                    (p.starts_with("app/") && p.contains("/Models/"))
+                    (p.starts_with("app/")
+                        && (p.contains("/Models/")
+                            || p.contains("/Model/")
+                            || p.contains("/Entities/")))
                         || statuses
                         || module(&["models/", "entities/"])
                 }
@@ -522,36 +543,6 @@ impl Cache {
                 && !self.built.contains_key(&(root.to_owned(), kind))
             {
                 complete = false;
-                continue;
-            }
-            if remaining < std::time::Duration::from_millis(200)
-                && matches!(
-                    kind,
-                    RefKind::Config
-                        | RefKind::Table
-                        | RefKind::Column
-                        | RefKind::Controller
-                        | RefKind::View
-                        | RefKind::Translation
-                        | RefKind::Ability
-                        | RefKind::RateLimiter
-                        | RefKind::Component
-                        | RefKind::Livewire
-                        | RefKind::InertiaPage
-                        | RefKind::Section
-                        | RefKind::Stack
-                        | RefKind::Asset
-                        | RefKind::OpenApi
-                        | RefKind::TokenAbility
-                        | RefKind::Channel
-                        | RefKind::Command
-                        | RefKind::Role
-                        | RefKind::Permission
-                        | RefKind::Directive
-                )
-                || (remaining < std::time::Duration::from_millis(200)
-                    && kind.config_prefix().is_some())
-            {
                 continue;
             }
             self.get(kind, project, root);

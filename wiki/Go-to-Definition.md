@@ -40,7 +40,7 @@ The string under the cursor is recognised by the call it is passed to (see each 
 | Ability: `can()`, `authorize()`, `Gate::allows()`, `@can`, `can:` | the `Gate::define()` or the policy method |
 | Rate limiter in `throttle:` | its `RateLimiter::for()` |
 | Disk, cache store, queue connection, log channel, database connection, mailer, guard, password broker, broadcaster | its entry in the `config/` file — [Drivers and connections](Drivers-and-Connections.md) |
-| Column in `where('…')`, `orderBy('…')`, `create(['…' => …])`, `$fillable`… | the migration line that creates the column — [Eloquent columns and relations](Eloquent-Columns-and-Relations.md) |
+| Column in `where('…')`, `orderBy('…')`, `create(['…' => …])`, `$fillable`… | the migration line that creates the column, or its `@property` in `_ide_helper_models.php` when migrations don't have it — [Eloquent columns and relations](Eloquent-Columns-and-Relations.md) |
 | Relation in `with('…')`, `whereHas('…')`, `$with`… (each segment of `posts.comments`) | the relation method in the model |
 | Controller method in `[OrderController::class, 'show']`, `Route::get(…, [Controller::class, '…'])`, `'Controller@method'`, `'Sub\Controller@method'`, `['uses' => '…']`, `Route::controller(…)->group(…)`, `action()` | the controller class (class half of `'Controller@method'` or resource controller string) or method (following parent controllers in the project) |
 | Artisan command in `Artisan::call()`, `$schedule->command()` | where the command is declared |
@@ -65,7 +65,8 @@ Click on the name after `<x-` or `<livewire:`.
 | A relation after `->` (`$order->user`) | the related model's class |
 | A column cast to an enum (`$order->status`) | the enum |
 | A column cast to a class (`$coupon->discount`) | the class its cast's `get()` returns, or the cast class — [Casts](Casts.md) |
-| Any other column after `->` | the migration line that creates it — [Model members](Model-Members.md) |
+| Any other column after `->` or in a `DB::table()` chain (including `join` aliases and local query variables) | the migration line that creates it, or the `@property` in `_ide_helper_models.php`, `@property`, `$fillable`, `$casts` or accessor of the model when migrations don't have it — [Model members](Model-Members.md), [Eloquent columns and relations](Eloquent-Columns-and-Relations.md) |
+| A validated field after `$request->` on a `FormRequest` variable | the top-level key in the request's `rules()` method — [Form Requests](Hub-Form-Requests.md) |
 | A scope call (`Product::published()`, `$query->published()`) | the scope method — [Scopes](Scopes.md) |
 | `factory` in `User::factory()` | the model's factory class, or `HasFactory::factory()` when it has none — [Factories](Factories.md) |
 | `HasFactory` in a model | the model's factory class, or the `HasFactory` trait |
@@ -86,7 +87,7 @@ In a file under `routes/` (or in the route files of an enabled [module](Modules.
 
 ### Container-resolved method calls
 
-Ctrl+click on a method call resolved through the service container (`app(OrderService::class)->process()`, `resolve(OrderService::class)->process()`, `App::make(OrderService::class)->process()`, `app()->make(...)`, or a local variable `$service = app(OrderService::class); $service->process()`) opens that method on the resolved class, interface, trait, or parent class.
+Ctrl+click on a method call resolved through the service container (`app(OrderService::class)->process()`, `resolve(OrderService::class)->process()`, `App::make(OrderService::class)->process()`, `app()->make(...)`, or a local variable `$service = app(OrderService::class); $service->process()`) opens that method on the resolved class, interface, trait, or parent class. Member completion after `->` / `?->` suggests public methods and properties (including inherited and trait members), and Find Usages / Show Usages on the method declaration lists those container-resolved call sites too (including calls that resolve through a subclass or trait).
 
 ### Cache keys
 

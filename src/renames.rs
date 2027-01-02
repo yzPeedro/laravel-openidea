@@ -133,7 +133,7 @@ pub fn string_at(text: &str, cursor: usize) -> Option<Str> {
     if !line.contains('\'') && !line.contains('"') {
         return None;
     }
-    let tokens = php::tokenize(text, line_start, line_end);
+    let tokens = php::tokenize(text, 0, text.len());
     tokens.iter().find_map(|t| {
         let Kind::Str { value, .. } = &t.kind else {
             return None;
@@ -1118,12 +1118,14 @@ mod tests {
     }
 
     #[test]
-    fn string_at_scans_only_the_cursor_line() {
+    fn string_at_finds_the_string_under_the_cursor() {
         let text = "<?php\n$a = 1 + 2;\nreturn route('admin.users');\n";
         assert!(string_at(text, text.find("1 + 2").unwrap()).is_none());
         let found = string_at(text, text.find("admin.users").unwrap() + 2).unwrap();
         assert_eq!(found.value, "admin.users");
         assert_eq!(&text[found.start..found.end], "admin.users");
+        let text = "<?php\n/* it isn't\n don't route('a.b') */\n$a = 1;\n";
+        assert!(string_at(text, text.find("a.b").unwrap()).is_none());
     }
 
     #[test]

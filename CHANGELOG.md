@@ -4,7 +4,18 @@ All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](h
 
 ## Unreleased
 
-- Performance: kept activation and editor calls within OpenIDEA's WASM time budget on large multi-module projects by deferring heavy sync work out of `activate()`, tightening warm-up and event slices, listing project files incrementally, caching PSR-4 maps, route checks, model sources, enum casts, database schema, and per-file inspection findings, and scoping inlay hints and string lookups to the viewport or cursor line.
+- Form Request fields: completion and Ctrl+click after `$request->` on a typed `FormRequest` parameter now suggest the top-level keys of the array its `rules()` method returns, `parent::rules()` included, and jump to the rule definition, including requests inside enabled `nwidart/laravel-modules` modules.
+- `_ide_helper_models.php` fallback: when a migration does not define a column, completion and Ctrl+click fall back to `@property` entries from `_ide_helper_models.php` (parsed once and cached, invalidated on save and change). The unknown column inspection uses `_ide_helper_models.php` only for models whose table has no migration columns, keeping migrations as the source of truth whenever they exist.
+- `DB::table()` chains: column completion and Ctrl+click Go to Definition now resolve migration columns for `DB::table('table')`, `join` / `leftJoin` / `rightJoin` / `crossJoin` table aliases (`wo.status`, `d.content`), and local variables assigned from `DB::table(...)`.
+- Eloquent inference: variables now follow `foreach` over a query, query variables, `match`, `tap`, ternaries and `??`, and the property and return types of project classes, so `$this->service->find(1)->` completes the model. `$model->` also offers accessors, `withCount()`-style attributes and columns declared only on the model. `function` closures see only their parameters and `use (…)` variables, models in `app/Model/` and `app/Entities/` are read, and a class that isn't a model is no longer taken for one because of its name.
+- Performance: the plugin no longer indexes anything while OpenIDEA starts it. The findings of a file, the module namespaces, the source of the models and the values of enums are kept between calls, tables and columns are built in one pass, and inlay hints look only at the visible lines.
+
+## 0.19.0
+
+- Objects from the service container complete their public methods and properties after `->` and `?->`: `app(Foo::class)`, `resolve(Foo::class)`, `App::make(Foo::class)`, `app()->make(Foo::class)`, `$this->app->make(Foo::class)` and variables assigned from them. Members of parent classes, traits, interfaces and classes in `vendor` are included.
+- Find Usages on a method lists the calls made through the container, including those made on a subclass or on a class that uses the trait.
+- `nwidart/laravel-modules`: config keys use the names the module's service provider gives them with `mergeConfigFrom(…)`, `$nameLower` or `$moduleNameLower`, or else the `alias` in `module.json`. Files the provider doesn't name keep the name of their layout: `Config/taxes.php` is `taxes.…` and `config/taxes.php` is `billing.taxes.…`.
+- Ctrl+click and Find Usages on a key in a module's config file list where it is read, starting with the files of that module.
 
 ## 0.18.2
 
