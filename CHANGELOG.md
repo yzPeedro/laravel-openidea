@@ -6,6 +6,7 @@ All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](h
 
 - Form Request fields: completion and Ctrl+click after `$request->` on a typed `FormRequest` parameter now suggest the top-level keys of the array its `rules()` method returns, `parent::rules()` included, and jump to the rule definition, including requests inside enabled `nwidart/laravel-modules` modules.
 - `_ide_helper_models.php` fallback: when a migration does not define a column, completion and Ctrl+click fall back to `@property` entries from `_ide_helper_models.php` (parsed once and cached, invalidated on save and change). The unknown column inspection uses `_ide_helper_models.php` only for models whose table has no migration columns, keeping migrations as the source of truth whenever they exist.
+- `DB::table()` chains: column completion and Ctrl+click Go to Definition now resolve migration columns for `DB::table('table')`, `join` / `leftJoin` / `rightJoin` / `crossJoin` table aliases (`wo.status`, `d.content`), and local variables assigned from `DB::table(...)`.
 
 ## 0.19.0
 
