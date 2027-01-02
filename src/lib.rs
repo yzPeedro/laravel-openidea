@@ -154,6 +154,7 @@ pub struct Laravel {
     statuses: BTreeMap<String, String>,
     route_files: BTreeMap<String, std::rc::Rc<routefiles::RouteFiles>>,
     ide_helper: BTreeMap<String, Option<std::rc::Rc<eloquent::IdeHelperIndex>>>,
+    psr4_cache: BTreeMap<String, std::rc::Rc<Vec<(String, String)>>>,
 }
 
 const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -254,7 +255,21 @@ pub(crate) fn string_refs(text: &str, blade: bool) -> Vec<(RefKind, String, bool
     out
 }
 
+thread_local! {
+    static LAST_SCOPE: std::cell::RefCell<(String, Scope)> = std::cell::RefCell::default();
+}
+
 fn scope_of(text: &str) -> Scope {
+    LAST_SCOPE.with_borrow_mut(|(last, scope)| {
+        if last != text {
+            *scope = parse_scope(text);
+            text.clone_into(last);
+        }
+        scope.clone()
+    })
+}
+
+fn parse_scope(text: &str) -> Scope {
     match parse_class(text) {
         Some(class) => Scope {
             model: is_model(&class),
@@ -590,6 +605,7 @@ impl Laravel {
         self.live.clear();
         self.route_files.clear();
         self.ide_helper.clear();
+        self.psr4_cache.clear();
         self.cache.clear();
     }
 
@@ -656,6 +672,17 @@ impl Laravel {
         }
     }
 
+    pub(crate) fn psr4(
+        &mut self,
+        project: &Project,
+        root: &str,
+    ) -> std::rc::Rc<Vec<(String, String)>> {
+        self.psr4_cache
+            .entry(root.to_owned())
+            .or_insert_with(|| std::rc::Rc::new(modules::psr4(project, root)))
+            .clone()
+    }
+
     pub(crate) fn route_files(
         &mut self,
         project: &Project,
@@ -669,6 +696,9 @@ impl Laravel {
 
     fn forget_route_files(&mut self, root: &str, path: &str) {
         let own = project::rel(root, path).replace('\\', "/");
+        if modules::changes_modules(&own) {
+            self.psr4_cache.remove(root);
+        }
         if modules::changes_modules(&own)
             || own == "bootstrap/app.php"
             || own.ends_with("/Providers/RouteServiceProvider.php")
@@ -1161,12 +1191,13 @@ impl Laravel {
         if own_class(caller_text).is_some_and(|own| own.short == model.short && own.fqn == fqn) {
             return self.enclosing_model(project, root, caller_text).is_some();
         }
-        match fqn
-            .and_then(|fqn| container::file_for_fqn(project, root, &fqn).map(|file| (fqn, file)))
-        {
+        match fqn.and_then(|fqn| {
+            container::file_for_fqn(project, &self.psr4(project, root), &fqn)
+                .map(|file| (fqn, file))
+        }) {
             Some((fqn, (rel, src))) => {
                 indexed.contains(&project::join(root, &rel))
-                    || container::is_eloquent_class(project, root, &fqn, &src)
+                    || container::is_eloquent_class(project, &self.psr4(project, root), &fqn, &src)
             }
             None => !indexed.is_empty(),
         }
@@ -1180,14 +1211,18 @@ impl Laravel {
         model: &ModelRef,
     ) -> Option<(String, String, String)> {
         if let Some(fqn) = &model.fqn
-            && let Some((rel, src)) = container::file_for_fqn(project, root, fqn)
-            && container::is_eloquent_class(project, root, fqn, &src)
+            && let Some((rel, src)) =
+                container::file_for_fqn(project, &self.psr4(project, root), fqn)
+            && container::is_eloquent_class(project, &self.psr4(project, root), fqn, &src)
         {
             return Some((fqn.clone(), project::join(root, &rel), src));
         }
-        if let Some((fqn, rel, src)) =
-            container::resolve_project_model(project, root, caller_text, &model.short)
-        {
+        if let Some((fqn, rel, src)) = container::resolve_project_model(
+            project,
+            &self.psr4(project, root),
+            caller_text,
+            &model.short,
+        ) {
             return Some((fqn, project::join(root, &rel), src));
         }
         let path = self
@@ -1236,10 +1271,15 @@ impl Laravel {
             }
         }
         let (owner_fqn, abs_path, src) = self.model_source(project, root, caller_text, model)?;
-        let (_, kind, target_fqn, _) =
-            container::collect_model_relations(project, root, &owner_fqn, Some((&abs_path, &src)))
-                .into_iter()
-                .find(|(m, _, _, _)| m.eq_ignore_ascii_case(name))?;
+        let (_, kind, target_fqn, _) = container::collect_model_relations(
+            project,
+            root,
+            &self.psr4(project, root),
+            &owner_fqn,
+            Some((&abs_path, &src)),
+        )
+        .into_iter()
+        .find(|(m, _, _, _)| m.eq_ignore_ascii_case(name))?;
         Some((ModelRef::new(&target_fqn?), kind))
     }
 
@@ -1250,7 +1290,8 @@ impl Laravel {
             let fqn = container::resolve_class_fqn(text, &class).filter(|f| f.contains('\\'));
             Some(ModelRef::from_parts(class, fqn))
         } else {
-            let (fqn, _, _) = container::resolve_project_model(project, root, text, &class)?;
+            let (fqn, _, _) =
+                container::resolve_project_model(project, &self.psr4(project, root), text, &class)?;
             Some(ModelRef::from_parts(class, Some(fqn)))
         }
     }
@@ -1351,11 +1392,20 @@ impl Laravel {
                     .and_then(|c| container::resolve_class_fqn(text, &c));
                 let seed = (own_fqn.as_deref() == Some(cur_fqn.as_str())).then_some(text);
                 let (next_fqn, many) = if let Some(call) = step.strip_suffix("()") {
-                    container::resolve_method_return_type(project, root, &cur_fqn, call)?
+                    container::resolve_method_return_type(
+                        project,
+                        &self.psr4(project, root),
+                        &cur_fqn,
+                        call,
+                    )?
                 } else {
                     (
                         container::resolve_property_type_seeded(
-                            project, root, &cur_fqn, step, seed,
+                            project,
+                            &self.psr4(project, root),
+                            &cur_fqn,
+                            step,
+                            seed,
                         )?,
                         false,
                     )
@@ -1473,11 +1523,22 @@ impl Laravel {
                     .class
                     .and_then(|c| container::resolve_class_fqn(text, &c));
                 let seed = (own_fqn.as_deref() == Some(cur_fqn.as_str())).then_some(text);
-                let next_fqn = container::resolve_method_return_type(project, root, &cur_fqn, step)
-                    .map(|(f, _)| f)
-                    .or_else(|| {
-                        container::resolve_property_type_seeded(project, root, &cur_fqn, step, seed)
-                    })?;
+                let next_fqn = container::resolve_method_return_type(
+                    project,
+                    &self.psr4(project, root),
+                    &cur_fqn,
+                    step,
+                )
+                .map(|(f, _)| f)
+                .or_else(|| {
+                    container::resolve_property_type_seeded(
+                        project,
+                        &self.psr4(project, root),
+                        &cur_fqn,
+                        step,
+                        seed,
+                    )
+                })?;
                 let candidate = ModelRef::new(&next_fqn);
                 if self.is_model(project, root, text, &candidate) {
                     current = candidate;
@@ -1706,8 +1767,13 @@ impl Laravel {
                     && let eloquent::Base::Var(var) = &access.base
                     && let Some(eloquent::Origin::Class { name, many: false }) =
                         eloquent::origin(&doc.text, cursor, var)
-                    && let Some(fields) =
-                        container::form_request_fields(project, root, &doc.text, &name)
+                    && let Some(fields) = container::form_request_fields(
+                        project,
+                        root,
+                        &self.psr4(project, root),
+                        &doc.text,
+                        &name,
+                    )
                 {
                     return Some(items(RefKind::Column, &fields, typed, replace));
                 }
@@ -1832,9 +1898,13 @@ impl Laravel {
             .collect();
         if let Some((owner_fqn, abs_path, src)) = &model_src {
             let mut rel_seen = rel_names.clone();
-            for (rname, kind, target_fqn, loc) in
-                container::collect_model_relations(project, root, owner_fqn, Some((abs_path, src)))
-            {
+            for (rname, kind, target_fqn, loc) in container::collect_model_relations(
+                project,
+                root,
+                &self.psr4(project, root),
+                owner_fqn,
+                Some((abs_path, src)),
+            ) {
                 if rel_seen.insert(rname.to_ascii_lowercase()) {
                     let detail = match target_fqn {
                         Some(t) => format!("{kind} → {}", t.rsplit('\\').next().unwrap_or(&t)),
@@ -1846,6 +1916,7 @@ impl Laravel {
             let extra_cols: Vec<Entry> = container::collect_model_columns(
                 project,
                 root,
+                &self.psr4(project, root),
                 owner_fqn,
                 &rel_seen,
                 Some((abs_path, src)),
@@ -1856,11 +1927,16 @@ impl Laravel {
             if !extra_cols.is_empty() {
                 out.extend(items(RefKind::Column, &extra_cols, typed, replace));
             }
-            let accessors: Vec<Entry> =
-                container::collect_model_accessors(project, root, owner_fqn, Some((abs_path, src)))
-                    .into_iter()
-                    .filter(|e| seen_cols.insert(e.key.to_ascii_lowercase()))
-                    .collect();
+            let accessors: Vec<Entry> = container::collect_model_accessors(
+                project,
+                root,
+                &self.psr4(project, root),
+                owner_fqn,
+                Some((abs_path, src)),
+            )
+            .into_iter()
+            .filter(|e| seen_cols.insert(e.key.to_ascii_lowercase()))
+            .collect();
             if !accessors.is_empty() {
                 out.extend(items(RefKind::Column, &accessors, typed, replace));
             }
@@ -2372,8 +2448,13 @@ impl Laravel {
                     && let eloquent::Base::Var(var) = &access.base
                     && let Some(eloquent::Origin::Class { name, many: false }) =
                         eloquent::origin(&doc.text, cursor, var)
-                    && let Some(fields) =
-                        container::form_request_fields(project, root, &doc.text, &name)
+                    && let Some(fields) = container::form_request_fields(
+                        project,
+                        root,
+                        &self.psr4(project, root),
+                        &doc.text,
+                        &name,
+                    )
                     && let Some(entry) = fields.into_iter().find(|e| e.key == word)
                 {
                     return Some(vec![entry.location]);
@@ -2434,7 +2515,14 @@ impl Laravel {
             return Some(fallback);
         }
         if let Some((owner_fqn, _, _)) = self.model_source(project, root, &doc.text, &model)
-            && let Some(loc) = container::find_member_in_fqn(project, root, &owner_fqn, &word, true)
+            && let Some(loc) = container::find_member_in_fqn(
+                project,
+                root,
+                &self.psr4(project, root),
+                &owner_fqn,
+                &word,
+                true,
+            )
         {
             return Some(vec![loc]);
         }
@@ -3306,7 +3394,7 @@ impl Providers for Laravel {
         let blade = is_blade(&doc.path);
         if php::open_arg_at(&doc.text, blade, cursor).is_none()
             && let Some((members, start)) =
-                container::members_at(&project, &root, &doc.text, cursor)
+                container::members_at(&project, &self.psr4(&project, &root), &doc.text, cursor)
         {
             let replace = Range::new(position(&doc.text, start), at);
             let out = object_items(&members, &doc.text[start..cursor], replace);
@@ -3576,7 +3664,13 @@ impl Providers for Laravel {
             return found;
         }
         if !is_blade(&doc.path)
-            && let Some(found) = container::definition(&project, &root, &doc.text, cursor)
+            && let Some(found) = container::definition(
+                &project,
+                &root,
+                &self.psr4(&project, &root),
+                &doc.text,
+                cursor,
+            )
         {
             return vec![found];
         }
@@ -3862,6 +3956,7 @@ impl openidea_plugin::Plugin for Laravel {
                         }
                         self.reindex_usages(&project, &root, path);
                         self.forget_commands(&root, path);
+                        self.forget_route_files(&root, path);
                         self.cache.invalidate(&root, path);
                         if let Ok(text) = project.read_file(path) {
                             self.remember_original(&root, path, &text, true);
@@ -8587,7 +8682,7 @@ function query() {
         let src = "<?php\nnamespace App\\ViewModels;\nclass OrderViewModel extends ViewModel {}\n";
         assert!(!container::is_eloquent_class(
             &project,
-            "/project",
+            &modules::psr4(&project, "/project"),
             "App\\ViewModels\\OrderViewModel",
             src
         ));
@@ -8728,6 +8823,34 @@ function query() {
             let found = plugin.definition(&doc("app/X.php", src), at(src, needle, 3));
             assert_eq!(found.len(), 1, "{needle}: {found:?}");
         }
+    }
+
+    #[test]
+    fn a_namespace_added_to_composer_is_followed_after_the_save() {
+        let host = setup();
+        let composer = |extra: &str| {
+            format!(
+                r#"{{"require":{{"laravel/framework":"^12.0"}},"autoload":{{"psr-4":{{"App\\":"app/"{extra}}}}}}}"#
+            )
+        };
+        host.add_file("composer.json", &composer(""));
+        host.add_file(
+            "domain/Crew/Pilot.php",
+            "<?php\nnamespace Domain\\Crew;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Pilot extends Model {\n    public function getCallSignAttribute(): string { return ''; }\n}\n",
+        );
+        let src = "<?php\nuse Domain\\Crew\\Pilot;\nfunction f(Pilot $p) { $p->; }\n";
+        let mut plugin = Laravel::default();
+        let offered = |plugin: &mut Laravel| {
+            let found = plugin.completion(&doc("app/X.php", src), at(src, "$p->", 4), None);
+            labels(&found).contains(&"call_sign")
+        };
+        assert!(!offered(&mut plugin));
+        host.add_file("composer.json", &composer(r#","Domain\\":"domain/""#));
+        plugin.handle_events(
+            &[Event::FileSaved("/project/composer.json".into())],
+            &host.invocation(),
+        );
+        assert!(offered(&mut plugin));
     }
 
     #[test]
