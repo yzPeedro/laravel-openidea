@@ -336,7 +336,7 @@ fn walk_hierarchy<F>(
 
 pub fn members_at(
     project: &Project,
-    root: &str,
+    project_map: &[(String, String)],
     text: &str,
     cursor: usize,
 ) -> Option<(objects::Members, usize)> {
@@ -354,9 +354,8 @@ pub fn members_at(
     let raw_class = receiver_class(text, arrow_start)?;
     let fqn = resolve_class_fqn(text, &raw_class)?;
 
-    let project_map = crate::modules::psr4(project, root);
     let mut combined: Option<objects::Members> = None;
-    walk_hierarchy(project, &project_map, true, &fqn, |_, _, src, _| {
+    walk_hierarchy(project, project_map, true, &fqn, |_, _, src, _| {
         if let Some(members) = objects::read(src) {
             match &mut combined {
                 None => combined = Some(members),
@@ -388,7 +387,13 @@ pub fn members_at(
     has_items.then_some((combined, prefix_start))
 }
 
-pub fn definition(project: &Project, root: &str, text: &str, cursor: usize) -> Option<Location> {
+pub fn definition(
+    project: &Project,
+    root: &str,
+    project_map: &[(String, String)],
+    text: &str,
+    cursor: usize,
+) -> Option<Location> {
     let (start, end) = eloquent::word_span(text, cursor)?;
     let method = &text[start..end];
     if !text[end..].trim_start().starts_with('(') {
@@ -398,11 +403,10 @@ pub fn definition(project: &Project, root: &str, text: &str, cursor: usize) -> O
     let raw_class = receiver_class(text, arrow_start)?;
     let fqn = resolve_class_fqn(text, &raw_class)?;
 
-    let project_map = crate::modules::psr4(project, root);
     let mut found = None;
     walk_hierarchy(
         project,
-        &project_map,
+        project_map,
         true,
         &fqn,
         |_, rel_path, src, parsed| {
@@ -424,16 +428,16 @@ pub fn definition(project: &Project, root: &str, text: &str, cursor: usize) -> O
 pub(crate) fn form_request_fields(
     project: &Project,
     root: &str,
+    project_map: &[(String, String)],
     caller_text: &str,
     class_name: &str,
 ) -> Option<Vec<crate::index::Entry>> {
     let fqn = resolve_class_fqn(caller_text, class_name)?;
-    let project_map = crate::modules::psr4(project, root);
     let mut is_request = false;
     let mut files: Vec<(String, String)> = Vec::new();
     walk_hierarchy(
         project,
-        &project_map,
+        project_map,
         false,
         &fqn,
         |cur_fqn, path, src, parsed| {
@@ -452,7 +456,7 @@ pub(crate) fn form_request_fields(
                 let parent = parent.trim_start_matches('\\');
                 parent.eq_ignore_ascii_case("Illuminate\\Foundation\\Http\\FormRequest")
                     || parent.rsplit('\\').next() == Some("FormRequest")
-                        && casts::file_of(project, &project_map, parent).is_none()
+                        && casts::file_of(project, project_map, parent).is_none()
             });
             ControlFlow::Continue(())
         },
@@ -1157,14 +1161,21 @@ fn is_eloquent_vendor_short(short: &str) -> bool {
     )
 }
 
-pub(crate) fn file_for_fqn(project: &Project, root: &str, fqn: &str) -> Option<(String, String)> {
+pub(crate) fn file_for_fqn(
+    project: &Project,
+    project_map: &[(String, String)],
+    fqn: &str,
+) -> Option<(String, String)> {
     let clean = fqn.trim_start_matches('\\');
-    let project_map = crate::modules::psr4(project, root);
-    casts::file_of(project, &project_map, clean)
+    casts::file_of(project, project_map, clean)
 }
 
-pub(crate) fn is_eloquent_class(project: &Project, root: &str, fqn: &str, src: &str) -> bool {
-    let project_map = crate::modules::psr4(project, root);
+pub(crate) fn is_eloquent_class(
+    project: &Project,
+    project_map: &[(String, String)],
+    fqn: &str,
+    src: &str,
+) -> bool {
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
     queue.push_back((fqn.trim_start_matches('\\').to_owned(), src.to_owned()));
@@ -1191,7 +1202,7 @@ pub(crate) fn is_eloquent_class(project: &Project, root: &str, fqn: &str, src: &
             if is_eloquent_base(clean_parent) {
                 return true;
             }
-            if let Some((_, p_src)) = casts::file_of(project, &project_map, clean_parent) {
+            if let Some((_, p_src)) = casts::file_of(project, project_map, clean_parent) {
                 queue.push_back((clean_parent.to_owned(), p_src));
             } else if is_eloquent_vendor_short(
                 clean_parent.rsplit('\\').next().unwrap_or(clean_parent),
@@ -1205,14 +1216,13 @@ pub(crate) fn is_eloquent_class(project: &Project, root: &str, fqn: &str, src: &
 
 pub(crate) fn resolve_project_model(
     project: &Project,
-    root: &str,
+    project_map: &[(String, String)],
     caller_text: &str,
     class_name: &str,
 ) -> Option<(String, String, String)> {
     let fqn = resolve_class_fqn(caller_text, class_name)?;
-    let project_map = crate::modules::psr4(project, root);
-    let (rel_path, src) = casts::file_of(project, &project_map, &fqn)?;
-    is_eloquent_class(project, root, &fqn, &src).then_some((fqn, rel_path, src))
+    let (rel_path, src) = casts::file_of(project, project_map, &fqn)?;
+    is_eloquent_class(project, project_map, &fqn, &src).then_some((fqn, rel_path, src))
 }
 
 fn property_span(text: &str, name: &str) -> Option<(usize, usize)> {
@@ -1343,11 +1353,11 @@ pub(crate) fn relation_target_fqn(src: &str, owner_fqn: &str, method_name: &str)
 pub(crate) fn collect_model_columns(
     project: &Project,
     root: &str,
+    project_map: &[(String, String)],
     fqn: &str,
     relation_names: &BTreeSet<String>,
     seed: Option<(&str, &str)>,
 ) -> Vec<crate::index::Entry> {
-    let project_map = crate::modules::psr4(project, root);
     let root_fqn = fqn.trim_start_matches('\\').to_owned();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -1400,7 +1410,7 @@ pub(crate) fn collect_model_columns(
     let mut saw_root = false;
     walk_hierarchy(
         project,
-        &project_map,
+        project_map,
         false,
         &root_fqn,
         |clean, rel_path, src, _parsed| {
@@ -1424,10 +1434,10 @@ pub(crate) fn collect_model_columns(
 pub(crate) fn collect_model_accessors(
     project: &Project,
     root: &str,
+    project_map: &[(String, String)],
     fqn: &str,
     seed: Option<(&str, &str)>,
 ) -> Vec<crate::index::Entry> {
-    let project_map = crate::modules::psr4(project, root);
     let root_fqn = fqn.trim_start_matches('\\').to_owned();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -1452,7 +1462,7 @@ pub(crate) fn collect_model_accessors(
     let mut saw_root = false;
     walk_hierarchy(
         project,
-        &project_map,
+        project_map,
         false,
         &root_fqn,
         |clean, rel_path, src, _parsed| {
@@ -1476,10 +1486,10 @@ pub(crate) fn collect_model_accessors(
 pub(crate) fn collect_model_relations(
     project: &Project,
     root: &str,
+    project_map: &[(String, String)],
     fqn: &str,
     seed: Option<(&str, &str)>,
 ) -> Vec<(String, String, Option<String>, Location)> {
-    let project_map = crate::modules::psr4(project, root);
     let root_fqn = fqn.trim_start_matches('\\').to_owned();
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -1525,7 +1535,7 @@ pub(crate) fn collect_model_relations(
     let mut saw_root = false;
     walk_hierarchy(
         project,
-        &project_map,
+        project_map,
         false,
         &root_fqn,
         |clean, rel_path, src, _parsed| {
@@ -1549,15 +1559,15 @@ pub(crate) fn collect_model_relations(
 pub(crate) fn find_member_in_fqn(
     project: &Project,
     root: &str,
+    project_map: &[(String, String)],
     fqn: &str,
     member: &str,
     stop_at_eloquent_base: bool,
 ) -> Option<Location> {
-    let project_map = crate::modules::psr4(project, root);
     let mut found = None;
     walk_hierarchy(
         project,
-        &project_map,
+        project_map,
         !stop_at_eloquent_base,
         fqn,
         |clean, rel_path, src, parsed| {
@@ -1612,18 +1622,17 @@ pub(crate) fn find_member_in_fqn(
 
 pub(crate) fn resolve_property_type_seeded(
     project: &Project,
-    root: &str,
+    project_map: &[(String, String)],
     fqn: &str,
     prop_name: &str,
     seed_src: Option<&str>,
 ) -> Option<String> {
-    let project_map = crate::modules::psr4(project, root);
     let root_fqn = fqn.trim_start_matches('\\').to_owned();
     let mut found = None;
     let mut saw_root = false;
     walk_hierarchy(
         project,
-        &project_map,
+        project_map,
         false,
         &root_fqn,
         |clean, _rel_path, src, _parsed| {
@@ -1670,15 +1679,14 @@ pub(crate) fn resolve_property_type_seeded(
 
 pub(crate) fn resolve_method_return_type(
     project: &Project,
-    root: &str,
+    project_map: &[(String, String)],
     fqn: &str,
     method_name: &str,
 ) -> Option<(String, bool)> {
-    let project_map = crate::modules::psr4(project, root);
     let mut found = None;
     walk_hierarchy(
         project,
-        &project_map,
+        project_map,
         false,
         fqn,
         |clean, _rel_path, src, _parsed| {
@@ -1984,7 +1992,14 @@ mod tests {
         ];
         for src in cases {
             let cursor = src.find("process").unwrap() + 2;
-            let loc = definition(&p, "/project", src, cursor).expect(src);
+            let loc = definition(
+                &p,
+                "/project",
+                &crate::modules::psr4(&p, "/project"),
+                src,
+                cursor,
+            )
+            .expect(src);
             assert_eq!(loc.path, "/project/app/Services/OrderService.php");
             assert_eq!(loc.range.start.line, 4);
         }
@@ -2004,7 +2019,14 @@ mod tests {
         let p = project();
         let src = "<?php\nuse App\\Services\\LogService;\nclass C {\n    public function handle() {\n        $svc = app(LogService::class);\n        $svc->record();\n    }\n}\n";
         let cursor = src.find("record").unwrap() + 1;
-        let loc = definition(&p, "/project", src, cursor).expect("local variable jump");
+        let loc = definition(
+            &p,
+            "/project",
+            &crate::modules::psr4(&p, "/project"),
+            src,
+            cursor,
+        )
+        .expect("local variable jump");
         assert_eq!(loc.path, "/project/app/Services/LogService.php");
         assert_eq!(loc.range.start.line, 4);
     }
@@ -2046,6 +2068,7 @@ mod tests {
         let loc = definition(
             &p,
             "/project",
+            &crate::modules::psr4(&p, "/project"),
             inherited,
             inherited.find("charge").unwrap() + 1,
         )
@@ -2060,6 +2083,7 @@ mod tests {
         let loc = definition(
             &p,
             "/project",
+            &crate::modules::psr4(&p, "/project"),
             from_trait,
             from_trait.find("writeAudit").unwrap() + 1,
         )
@@ -2071,6 +2095,7 @@ mod tests {
         let loc = definition(
             &p,
             "/project",
+            &crate::modules::psr4(&p, "/project"),
             contract,
             contract.find("deliver").unwrap() + 1,
         )
@@ -2079,8 +2104,14 @@ mod tests {
         assert_eq!(loc.range.start.line, 4);
 
         let vendor = "<?php\nuse Acme\\Sdk\\Client;\napp(Client::class)->ping();\n";
-        let loc = definition(&p, "/project", vendor, vendor.find("ping").unwrap() + 1)
-            .expect("vendor psr4 method");
+        let loc = definition(
+            &p,
+            "/project",
+            &crate::modules::psr4(&p, "/project"),
+            vendor,
+            vendor.find("ping").unwrap() + 1,
+        )
+        .expect("vendor psr4 method");
         assert_eq!(loc.path, "/project/vendor/acme/sdk/src/Client.php");
         assert_eq!(loc.range.start.line, 4);
     }
@@ -2102,6 +2133,7 @@ mod tests {
             definition(
                 &p,
                 "/project",
+                &crate::modules::psr4(&p, "/project"),
                 src,
                 src.find("OrderService::class").unwrap() + 2
             )
@@ -2113,6 +2145,7 @@ mod tests {
             definition(
                 &p,
                 "/project",
+                &crate::modules::psr4(&p, "/project"),
                 missing,
                 missing.find("missingMethod").unwrap() + 2
             )
@@ -2273,7 +2306,13 @@ class OrderController
         let p = project();
 
         let direct = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)->";
-        let (m, start) = members_at(&p, "/project", direct, direct.len()).expect("direct members");
+        let (m, start) = members_at(
+            &p,
+            &crate::modules::psr4(&p, "/project"),
+            direct,
+            direct.len(),
+        )
+        .expect("direct members");
         assert_eq!(start, direct.len());
         assert_eq!(
             m.properties
@@ -2291,15 +2330,34 @@ class OrderController
         assert_eq!(instance_methods, ["fulfill"]);
 
         let prefix = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)->ful";
-        let (_, start) = members_at(&p, "/project", prefix, prefix.len()).expect("prefix members");
+        let (_, start) = members_at(
+            &p,
+            &crate::modules::psr4(&p, "/project"),
+            prefix,
+            prefix.len(),
+        )
+        .expect("prefix members");
         assert_eq!(&prefix[start..], "ful");
 
         let nullable = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)?->";
-        assert!(members_at(&p, "/project", nullable, nullable.len()).is_some());
+        assert!(
+            members_at(
+                &p,
+                &crate::modules::psr4(&p, "/project"),
+                nullable,
+                nullable.len()
+            )
+            .is_some()
+        );
 
         let via_resolve = "<?php\nuse App\\Contracts\\Mailer;\nresolve(Mailer::class)->";
-        let (m, _) =
-            members_at(&p, "/project", via_resolve, via_resolve.len()).expect("resolve interface");
+        let (m, _) = members_at(
+            &p,
+            &crate::modules::psr4(&p, "/project"),
+            via_resolve,
+            via_resolve.len(),
+        )
+        .expect("resolve interface");
         assert_eq!(
             m.methods
                 .iter()
@@ -2309,17 +2367,38 @@ class OrderController
         );
 
         let via_facade = "<?php\nuse App\\Services\\OrderService;\nuse Illuminate\\Support\\Facades\\App;\nApp::make(OrderService::class)->";
-        assert!(members_at(&p, "/project", via_facade, via_facade.len()).is_some());
+        assert!(
+            members_at(
+                &p,
+                &crate::modules::psr4(&p, "/project"),
+                via_facade,
+                via_facade.len()
+            )
+            .is_some()
+        );
 
         let inherited = "<?php\nuse Modules\\Billing\\Services\\InvoiceService;\n$svc = app(InvoiceService::class);\n$svc->";
-        let (m, _) =
-            members_at(&p, "/project", inherited, inherited.len()).expect("module inheritance");
+        let (m, _) = members_at(
+            &p,
+            &crate::modules::psr4(&p, "/project"),
+            inherited,
+            inherited.len(),
+        )
+        .expect("module inheritance");
         let names: Vec<&str> = m.methods.iter().map(|(n, _, _)| n.as_str()).collect();
         assert_eq!(names, ["summary", "charge", "writeAudit"]);
         assert_eq!(m.methods[0].1, "(): string");
 
         let in_string = "<?php\n'app(OrderService::class)->'";
-        assert!(members_at(&p, "/project", in_string, in_string.len() - 1).is_none());
+        assert!(
+            members_at(
+                &p,
+                &crate::modules::psr4(&p, "/project"),
+                in_string,
+                in_string.len() - 1
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2340,14 +2419,25 @@ class OrderController
         );
         let p = project();
         let call = "<?php\nuse Modules\\Billing\\Services\\Charge;\napp(Charge::class)->run();";
-        let loc = definition(&p, "/project", call, call.find("run").unwrap() + 1)
-            .expect("v11 module definition");
+        let loc = definition(
+            &p,
+            "/project",
+            &crate::modules::psr4(&p, "/project"),
+            call,
+            call.find("run").unwrap() + 1,
+        )
+        .expect("v11 module definition");
         assert_eq!(loc.path, "/project/Modules/Billing/app/Services/Charge.php");
         assert_eq!(loc.range.start.line, 4);
 
         let complete = "<?php\nuse Modules\\Billing\\Services\\Charge;\napp(Charge::class)->";
-        let (m, _) =
-            members_at(&p, "/project", complete, complete.len()).expect("v11 module completion");
+        let (m, _) = members_at(
+            &p,
+            &crate::modules::psr4(&p, "/project"),
+            complete,
+            complete.len(),
+        )
+        .expect("v11 module completion");
         assert_eq!(
             m.methods
                 .iter()
