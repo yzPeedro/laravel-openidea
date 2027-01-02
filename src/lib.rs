@@ -8840,7 +8840,7 @@ function query() {
         );
         let src = "<?php\nuse Domain\\Crew\\Pilot;\nfunction f(Pilot $p) { $p->; }\n";
         let mut plugin = Laravel::default();
-        let mut offered = |plugin: &mut Laravel| {
+        let offered = |plugin: &mut Laravel| {
             let found = plugin.completion(&doc("app/X.php", src), at(src, "$p->", 4), None);
             labels(&found).contains(&"call_sign")
         };
